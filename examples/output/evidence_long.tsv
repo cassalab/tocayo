@@ -1,0 +1,51 @@
+variant_id	code	applied	points	reason
+10-87933092-G-C	BS1	False	0	no gene-specific BS1 threshold configured
+10-87933092-G-C	PM2_Supporting	True	1	absent from gnomAD exomes and genomes (coverage not checked)
+10-87933092-G-C	PS1_Moderate	True	2	same amino acid change as Likely pathogenic p.Trp111Cys [PLP, 2*, VCV3669092, SpliceAI 0.01]
+10-87933092-G-C	PM5	False	0	not combined with PS1 at the same residue
+10-87933092-G-C	PP3_Moderate	True	2	REVEL 0.923 >= 0.773
+14-23419994-G-T	BS1	False	0	no gene-specific BS1 threshold configured
+14-23419994-G-T	PM2_Supporting	False	0	present in gnomAD (group-max AF 9.07e-07)
+14-23419994-G-T	PS1	False	0	no P/LP variant with the same amino acid change
+14-23419994-G-T	PM5_Supporting	True	1	different missense at the same residue is Likely pathogenic: p.Arg1193Leu [LP, 1*, VCV4801928, SpliceAI 0.00]; p.Arg1193His [LP, 3*, VCV42965, SpliceAI 0.00]; p.Arg1193Gly [LP, 1*, VCV2177351, SpliceAI 0.00]
+14-23419994-G-T	PP3_Moderate	True	2	REVEL 0.839 >= 0.773
+13-32336498-G-T	BS1	False	0	no gene-specific BS1 threshold configured
+13-32336498-G-T	PM2_Supporting	True	1	absent from gnomAD exomes and genomes (coverage not checked)
+13-32336498-G-T	PVS1	True	8	PTC at p.715; NMD predicted (>= 50 nt before the last exon junction); exon in 100% of Ensembl protein-coding isoforms; LoF mechanism established (ClinGen haploinsufficiency score 3)
+13-32336498-G-T	PP3	False	0	not used with PVS1-type variants
+17-7675238-T-G	BS1	False	0	no gene-specific BS1 threshold configured
+17-7675238-T-G	PM2_Supporting	False	0	present in gnomAD (group-max AF 1.16e-05)
+17-7675238-T-G	PVS1	True	8	acceptor of exon 5/11; exon skipping is out of frame, new PTC at c.553 predicted to trigger NMD; SpliceAI 1.00; exon in 76% of Ensembl protein-coding isoforms; LoF mechanism established (ClinGen haploinsufficiency score 3)
+17-7675238-T-G	PP3	False	0	not used with PVS1-type variants
+17-43057062-T-TG	BS1	False	0	no gene-specific BS1 threshold configured
+17-43057062-T-TG	PM2_Supporting	False	0	present in gnomAD (group-max AF 5.88e-05)
+17-43057062-T-TG	PVS1_Strong	True	4	PTC at p.1829 (from VEP fsTer); NMD not predicted; truncated region holds 32 P/LP (>=1*) missense/in-frame variants (critical region proxy); exon in 93% of Ensembl protein-coding isoforms; LoF mechanism established (ClinGen haploinsufficiency score 3)
+17-43057062-T-TG	PP3	False	0	not used with PVS1-type variants
+2-47403192-A-G	BS1	False	0	no gene-specific BS1 threshold configured
+2-47403192-A-G	PM2_Supporting	False	0	present in gnomAD (group-max AF 3.61e-05)
+2-47403192-A-G	PVS1_Moderate	True	2	start loss; next in-frame Met at p.26; 26 P/LP variant(s) between p.2 and p.26; LoF mechanism established (ClinGen haploinsufficiency score 3)
+19-11102727-AGTTCTGGAG-A	BS1	False	0	no gene-specific BS1 threshold configured
+19-11102727-AGTTCTGGAG-A	PM2_Supporting	True	1	absent from gnomAD exomes and genomes (coverage not checked)
+19-11102727-AGTTCTGGAG-A	PM4	True	2	inframe indel changes protein length (repeat regions not checked; BP3 not evaluated)
+19-11100245-C-T	BS1	False	0	no gene-specific BS1 threshold configured
+19-11100245-C-T	PM2_Supporting	False	0	present in gnomAD (group-max AF 0.033)
+19-11100245-C-T	BP7	True	-1	synonymous variant, SpliceAI 0.00 <= 0.1 (conservation not checked)
+17-43071077-T-A	BS1	False	0	no gene-specific BS1 threshold configured
+17-43071077-T-A	PM2_Supporting	False	0	present in gnomAD (group-max AF 0.000677)
+17-43071077-T-A	PS1	False	0	no P/LP variant with the same amino acid change
+17-43071077-T-A	PM5	False	0	no P/LP missense at this residue
+17-43071077-T-A	PP3/BP4	False	0	REVEL 0.505 in the indeterminate range; SpliceAI 0.00
+17-43082403-C-T	BS1	False	0	no gene-specific BS1 threshold configured
+17-43082403-C-T	PM2_Supporting	False	0	present in gnomAD (group-max AF 2.99e-05)
+17-43082403-C-T	PVS1	True	8	donor of exon 12/23; exon skipping is out of frame, new PTC at c.4192 predicted to trigger NMD; SpliceAI 0.99; exon in 93% of Ensembl protein-coding isoforms; LoF mechanism established (ClinGen haploinsufficiency score 3)
+17-43082403-C-T	PP3	False	0	not used with PVS1-type variants
+17-43071077-T-C	BA1	True	-99	gnomAD group-max AF 0.499 > 0.05 (stand-alone benign)
+17-43071077-T-C	PM2_Supporting	False	0	present in gnomAD (group-max AF 0.499)
+17-43071077-T-C	PS1	False	0	no P/LP variant with the same amino acid change
+17-43071077-T-C	PM5	False	0	no P/LP missense at this residue
+17-43071077-T-C	BP4	True	-1	REVEL 0.252 <= 0.29 and SpliceAI 0.00 <= 0.1
+17-43071077-T-G	BS1	False	0	no gene-specific BS1 threshold configured
+17-43071077-T-G	PM2_Supporting	True	1	absent from gnomAD exomes and genomes (coverage not checked)
+17-43071077-T-G	PS1	False	0	no P/LP variant with the same amino acid change
+17-43071077-T-G	PM5	False	0	no P/LP missense at this residue
+17-43071077-T-G	PP3/BP4	False	0	REVEL 0.574 in the indeterminate range; SpliceAI 0.00

@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tocayo"
+version = "2.0.0"
+description = "End-to-end ACMG/AMP evidence pipeline (ClinGen SVI refinements) built on ClinVar and Ensembl"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {file = "LICENSE"}
+dependencies = ["pandas>=1.5", "numpy>=1.22", "pyarrow>=10"]
+
+[project.scripts]
+tocayo = "tocayo.__main__:main"
+
+[tool.setuptools]
+packages = ["tocayo", "tocayo.evidence"]

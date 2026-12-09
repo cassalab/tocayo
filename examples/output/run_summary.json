@@ -1,0 +1,18 @@
+{
+ "timings_seconds": {
+  "1. ClinVar knowledge base": 0.45,
+  "2. Resolve input": 7.78,
+  "3. Annotate (Ensembl VEP: MANE transcript, REVEL, SpliceAI, CADD, LOFTEE, gnomAD)": 1.37,
+  "4. Gene models (canonical/MANE transcript, exons, CDS sequence, isoforms)": 0.01,
+  "5. ClinVar neighbours and gene-level LoF statistics": 0.49,
+  "6. Evidence (acmg_svi)": 0.0,
+  "done": 0.03
+ },
+ "variants": 12,
+ "classes": {
+  "Uncertain significance": 7,
+  "Likely pathogenic": 3,
+  "Likely benign": 1,
+  "Benign": 1
+ }
+}
