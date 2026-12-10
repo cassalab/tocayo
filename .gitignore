@@ -1,0 +1,7 @@
+
+# Local-only rule profiles
+local_profiles/
+# caches and outputs
+tocayo_cache/
+__pycache__/
+*.pyc

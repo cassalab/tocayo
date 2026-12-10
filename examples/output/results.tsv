@@ -1,0 +1,13 @@
+query	variant_id	gene	transcript	mane_select	hgvs_c	hgvs_p	consequence	clinvar_variation_id	clinvar_class	clinvar_stars	revel	alphamissense	spliceai_max	cadd_phred	gnomad_grpmax_af	loftee	exon	n_exons	nmd_predicted	codes	points	class
+10-87933092-G-C	10-87933092-G-C	PTEN	ENST00000371953	NM_000314.8	c.333G>C	p.Trp111Cys	missense	581617	Uncertain significance	1	0.923	0.9995	0.0	34.0			5.0	9.0		PM2_Supporting,PS1_Moderate,PP3_Moderate	5.0	Uncertain significance
+14-23419994-G-T	14-23419994-G-T	MYH7	ENST00000355349	NM_000257.4	c.3577C>A	p.Arg1193Ser	missense	264233	Conflicting classifications of pathogenicity	1	0.839	0.979	0.0	29.2	9.075e-07		27.0	40.0		PM5_Supporting,PP3_Moderate	3.0	Uncertain significance
+13-32336498-G-T	13-32336498-G-T	BRCA2	ENST00000380152	NM_000059.4	c.2143G>T	p.Gly715Ter	nonsense	1697218	Uncertain significance	0			0.0	23.8		HC	11.0	27.0	True	PM2_Supporting,PVS1	9.0	Likely pathogenic
+17-7675238-T-G	17-7675238-T-G	TP53	ENST00000269305	NM_000546.6	c.376-2A>C		canonical_splice	1298328	Uncertain significance	0			1.0	34.0	1.159e-05	HC		11.0		PVS1	8.0	Likely pathogenic
+NM_007294.4:c.5266dup	17-43057062-T-TG	BRCA1	ENST00000357654	NM_007294.4	c.5266dup	p.Gln1756ProfsTer74	frameshift	17677	Pathogenic	3			0.0	33.0	5.879e-05	HC	19.0	23.0	False	PVS1_Strong	4.0	Uncertain significance
+2-47403192-A-G	2-47403192-A-G	MSH2	ENST00000233146	NM_000251.3	c.1A>G	p.Met1?	start_lost	90833	Uncertain significance	3			0.0	22.6	3.605e-05		1.0	16.0		PVS1_Moderate	2.0	Uncertain significance
+19-11102727-AGTTCTGGAG-A	19-11102727-AGTTCTGGAG-A	LDLR	ENST00000558518	NM_000527.5	c.257_265del	p.Phe86_Arg88del	inframe_indel	251097	Uncertain significance	3							3.0	18.0		PM2_Supporting,PM4	3.0	Uncertain significance
+19-11100245-C-T	19-11100245-C-T	LDLR	ENST00000558518	NM_000527.5	c.90C>T	p.Asn30=	synonymous	251012	Conflicting classifications of pathogenicity	1			0.0	4.142	0.03298		2.0	18.0		BP7	-1.0	Likely benign
+rs1799966	17-43071077-T-A	BRCA1	ENST00000357654	NM_007294.4	c.4837A>T	p.Ser1613Cys	missense	37613	Benign/Likely benign	2	0.505	0.1022	0.0	16.31	0.0006769		15.0	23.0			0.0	Uncertain significance
+VCV000037584	17-43082403-C-T	BRCA1	ENST00000357654	NM_007294.4	c.4357+1G>A		canonical_splice	37584	Pathogenic	3			0.99	28.4	2.988e-05	HC		23.0		PVS1	8.0	Likely pathogenic
+rs1799966	17-43071077-T-C	BRCA1	ENST00000357654	NM_007294.4	c.4837A>G	p.Ser1613Gly	missense	41827	Benign	3	0.252	0.084	0.0	6.903	0.4993		15.0	23.0		BA1		Benign
+rs1799966	17-43071077-T-G	BRCA1	ENST00000357654	NM_007294.4	c.4837A>C	p.Ser1613Arg	missense	1743457	Uncertain significance	1	0.574	0.2955	0.0	12.62			15.0	23.0		PM2_Supporting	1.0	Uncertain significance

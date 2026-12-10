@@ -1,0 +1,21 @@
+# One variant per line. Any of: genomic (CHR-POS-REF-ALT), HGVS, rsID, ClinVar VariationID.
+# PS1: same amino-acid change as a Pathogenic ClinVar variant
+10-87933092-G-C
+# PM5: other missense at the same residue are Pathogenic
+14-23419994-G-T
+# PVS1, nonsense with NMD
+13-32336498-G-T
+# PVS1, canonical splice acceptor (exon-skipping model)
+17-7675238-T-G
+# Frameshift in the last exon, given as HGVS
+NM_007294.4:c.5266dup
+# Start loss
+2-47403192-A-G
+# In-frame deletion (PM4)
+19-11102727-AGTTCTGGAG-A
+# Synonymous (BP7 if no splice effect)
+19-11100245-C-T
+# Common variant by rsID (BA1); rsIDs expand to every allele Ensembl knows
+rs1799966
+# ClinVar VariationID input
+VCV000037584
