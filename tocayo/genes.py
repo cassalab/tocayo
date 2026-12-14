@@ -23,6 +23,13 @@ def translate(seq):
     return "".join(CODON.get(seq[i:i + 3], "X") for i in range(0, len(seq) - 2, 3))
 
 
+_COMP = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+
+
+def revcomp(seq):
+    return seq.translate(_COMP)[::-1]
+
+
 def _slim_gene(g):
     """Keep only what the rules need from a /lookup/symbol expand=1 record."""
     tx = [t for t in g.get("Transcript", []) if t.get("biotype") == "protein_coding" and t.get("Translation")]
@@ -137,6 +144,121 @@ class GeneModel:
         t = self.cds2tx(c)
         return bisect.bisect_left(self.tx_cum, t)  # 1-based exon index
 
+    def cds2g(self, c):
+        """CDS coordinate -> genomic position, or None if it falls outside the annotated exons."""
+        if not self.coding:
+            return None
+        t = self.cds2tx(c)
+        if t < 1 or t > self.tx_cum[-1]:
+            return None
+        i = bisect.bisect_left(self.tx_cum, t) - 1  # 0-based exon index
+        s, e = self.exons[i]
+        off = t - self.tx_cum[i] - 1
+        return s + off if self.strand == 1 else e - off
+
+    # -- frameshifts --------------------------------------------------------------------------------
+    def _cds_base(self, g):
+        """Plus-strand reference base at genomic position g if it lies in the CDS, else None."""
+        c = self.g2cds(g)
+        if c is None:
+            return None
+        b = self.cds_seq[c - 1]
+        return b if self.strand == 1 else revcomp(b)
+
+    def _cds_span(self, lo, r):
+        """CDS interval (c_lo, c_hi) of deleted genomic bases [lo, lo + len(r) - 1], or, for an insertion (r empty)
+        between lo - 1 and lo, (c_hi + 1, c_hi) with c_hi the CDS base before the insertion. None if not all in the CDS."""
+        if r:
+            c1, c2 = self.g2cds(lo), self.g2cds(lo + len(r) - 1)
+            if c1 is None or c2 is None or abs(c2 - c1) + 1 != len(r):  # outside the CDS, or spanning an intron
+                return None
+            return min(c1, c2), max(c1, c2)
+        c1, c2 = self.g2cds(lo - 1), self.g2cds(lo)
+        if c1 is None or c2 is None or abs(c1 - c2) != 1:
+            return None
+        return min(c1, c2) + 1, min(c1, c2)
+
+    def _slide_into_cds(self, lo, r, a):
+        """Shift a pure deletion (r) or insertion (a) along the genome to an equivalent placement whose changed bases
+        all lie in the CDS. Each one-base shift must keep the resulting sequence the same, which is checked against
+        the CDS sequence, so intronic sequence is never assumed. Returns (lo, r, a) or None."""
+        is_del = bool(r)
+        for step in (1, -1):
+            l, s = lo, r or a
+            for _ in range(len(s) + 1):
+                if step == 1:   # the base just after the change must equal the first changed base
+                    b = self._cds_base(l + (len(s) if is_del else 0))
+                    if b is None or b != s[0]:
+                        break
+                    l, s = l + 1, s[1:] + b
+                else:           # the base just before the change must equal the last changed base
+                    b = self._cds_base(l - 1)
+                    if b is None or b != s[-1]:
+                        break
+                    l, s = l - 1, b + s[:-1]
+                if self._cds_span(l, s if is_del else "") is not None:
+                    return (l, s, "") if is_del else (l, "", s)
+        return None
+
+    def frameshift_ptc(self, pos, ref, alt):
+        """Apply a VCF allele (genomic, plus-strand bases) to the canonical CDS and read the new frame.
+
+        Returns (first_altered, stop, length_change):
+          first_altered  first residue whose amino acid differs from the reference protein
+          stop           residue number of the first stop codon in the new frame, or None when the new frame
+                         reaches the end of the native CDS without one (read-through into the 3' UTR)
+          length_change  net change in CDS length in nucleotides (inserted minus deleted bases)
+        Returns None without CDS sequence, when any changed base (or either side of an insertion) lies
+        outside the CDS, or when the reference allele does not match the CDS sequence. An insertion or deletion
+        in a repeat at an exon edge is first moved to its equivalent placement inside the CDS, if there is one.
+        """
+        if not self.coding or not self.cds_seq or not isinstance(ref, str) or not isinstance(alt, str):
+            return None
+        try:
+            pos = int(pos)
+        except (TypeError, ValueError):
+            return None
+        ref, alt = ref.upper(), alt.upper()
+        # every reference base that lies in the CDS (anchor base included) must match the CDS sequence
+        for i, b in enumerate(ref):
+            c = self.g2cds(pos + i)
+            if c is not None and (self.cds_seq[c - 1] if self.strand == 1 else revcomp(self.cds_seq[c - 1])) != b:
+                return None
+        # minimal change: drop the shared prefix (VCF anchor base) and shared suffix
+        k = 0
+        while k < min(len(ref), len(alt)) and ref[k] == alt[k]:
+            k += 1
+        r, a, lo = ref[k:], alt[k:], pos + k
+        j = 0
+        while j < min(len(r), len(a)) and r[len(r) - 1 - j] == a[len(a) - 1 - j]:
+            j += 1
+        r, a = r[:len(r) - j], a[:len(a) - j]
+        if not r and not a:
+            return None
+        span = self._cds_span(lo, r)
+        if span is None and (not r or not a):
+            # a pure insertion or deletion in a repeat at the edge of an exon can straddle the exon boundary in
+            # its left-aligned VCF form; use the equivalent placement inside the CDS when there is one
+            moved = self._slide_into_cds(lo, r, a)
+            if moved is not None:
+                lo, r, a = moved
+                span = self._cds_span(lo, r)
+        if span is None:
+            return None
+        c_lo, c_hi = span  # deleted CDS bases (1-based; empty with c_hi = c_lo - 1 for a pure insertion)
+        if self.strand == -1:
+            a = revcomp(a)
+        new = self.cds_seq[:c_lo - 1] + a + self.cds_seq[c_hi:]
+        k0 = (c_lo - 1) // 3  # first changed codon (0-based)
+        prot = translate(new[k0 * 3:])
+        s = prot.find("*")
+        stop = k0 + s + 1 if s >= 0 else None
+        ref_prot = self.protein[k0:]
+        n = s + 1 if s >= 0 else len(prot)
+        d = next((i for i in range(n) if i >= len(ref_prot) or prot[i] != ref_prot[i]), None)
+        first = k0 + d + 1 if d is not None else None
+        return first, stop, len(a) - len(r)
+
     # -- NMD ----------------------------------------------------------------------------------------
     def nmd_for_ptc_cds(self, ptc_cds):
         """True if a stop codon starting at CDS coordinate ptc_cds is predicted to trigger NMD."""
@@ -147,7 +269,7 @@ class GeneModel:
         return self.last_junction_tx - self.cds2tx(ptc_cds) >= NMD_RULE_NT
 
     def nmd_for_codon(self, protein_pos):
-        if protein_pos is None:
+        if protein_pos is None or protein_pos != protein_pos:   # None or NaN (neighbour without a residue)
             return None
         return self.nmd_for_ptc_cds((int(protein_pos) - 1) * 3 + 1)
 

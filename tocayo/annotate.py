@@ -41,34 +41,12 @@ def pick_transcript(tcs, gene=None):
     return tcs[0] if tcs else None
 
 
-def slim(v):
-    """Flatten one VEP JSON record to the fields the evidence rules use."""
-    vid = _vid_from_input(v["input"]) if "input" in v else v.get("id")
-    _, _, ref, alt = vid.split("-")
-    if len(ref) != len(alt) and ref[0] == alt[0]:  # VEP keys frequencies by the trimmed allele
-        alt = alt[1:] or "-"
-    rec = {"variant_id": vid, "most_severe": v.get("most_severe_consequence")}
-    freq = {}
-    for c in v.get("colocated_variants", []) or []:
-        f = (c.get("frequencies") or {}).get(alt)
-        if f and any(k.startswith("gnomad") for k in f):
-            freq = f
-            if c.get("id", "").startswith("rs"):
-                rec["rsid"] = c["id"]
-            break
-    rec["gnomad_exomes_af"] = freq.get("gnomade")
-    rec["gnomad_genomes_af"] = freq.get("gnomadg")
-    grp = [freq.get(f"{src}_{g}") for src in ("gnomade", "gnomadg") for g in GRPMAX]
-    grp = [x for x in grp if x is not None]
-    rec["gnomad_grpmax_af"] = max(grp) if grp else None
-    rec["in_gnomad"] = bool(freq) and any((freq.get(k) or 0) > 0 for k in freq if k.startswith("gnomad"))
-    tcs = v.get("transcript_consequences") or []
-    # SpliceAI and the most damaging per-gene values can sit on any transcript: take the max over the gene
-    t = pick_transcript([x for x in tcs if x.get("biotype") == "protein_coding"] or tcs)
-    if t is None:
-        return rec
+def _gene_fields(tcs, t):
+    """Fields of transcript t, with SpliceAI and REVEL fallbacks over the transcripts of t's gene."""
+    rec = {}
     gene = t.get("gene_symbol")
     same = [x for x in tcs if x.get("gene_symbol") == gene]
+    # SpliceAI and the most damaging per-gene values can sit on any transcript: take the max over the gene
     sai = [x["spliceai"] for x in same if isinstance(x.get("spliceai"), dict)]
     if sai:
         best = max(sai, key=lambda s: max(s.get(k, 0) or 0 for k in ("DS_AG", "DS_AL", "DS_DG", "DS_DL")))
@@ -92,6 +70,45 @@ def slim(v):
     if rec["revel"] is None:  # REVEL is reported per transcript; fall back to any transcript of the gene
         rv = [x.get("revel") for x in same if x.get("revel") is not None]
         rec["revel"] = max(rv) if rv else None
+    return rec
+
+
+def slim(v):
+    """Flatten one VEP JSON record to the fields the evidence rules use."""
+    vid = _vid_from_input(v["input"]) if "input" in v else v.get("id")
+    _, _, ref, alt = vid.split("-")
+    if len(ref) != len(alt) and ref[0] == alt[0]:  # VEP keys frequencies by the trimmed allele
+        alt = alt[1:] or "-"
+    rec = {"variant_id": vid, "most_severe": v.get("most_severe_consequence")}
+    freq = {}
+    for c in v.get("colocated_variants", []) or []:
+        f = (c.get("frequencies") or {}).get(alt)
+        if f and any(k.startswith("gnomad") for k in f):
+            freq = f
+            if c.get("id", "").startswith("rs"):
+                rec["rsid"] = c["id"]
+            break
+    rec["gnomad_exomes_af"] = freq.get("gnomade")
+    rec["gnomad_genomes_af"] = freq.get("gnomadg")
+    grp = [freq.get(f"{src}_{g}") for src in ("gnomade", "gnomadg") for g in GRPMAX]
+    grp = [x for x in grp if x is not None]
+    rec["gnomad_grpmax_af"] = max(grp) if grp else None
+    rec["in_gnomad"] = bool(freq) and any((freq.get(k) or 0) > 0 for k in freq if k.startswith("gnomad"))
+    tcs = v.get("transcript_consequences") or []
+    pc = [x for x in tcs if x.get("biotype") == "protein_coding"] or tcs
+    t = pick_transcript(pc)
+    if t is None:
+        return rec
+    rec.update(_gene_fields(tcs, t))
+    # overlapping genes: keep each other gene's fields so a caller that knows the gene can use them
+    others = {}
+    for g in dict.fromkeys(x.get("gene_symbol") for x in pc):
+        if g and g != rec["gene"]:
+            tg = pick_transcript(pc, g)
+            if tg is not None and tg.get("gene_symbol") == g:
+                others[g] = _gene_fields(tcs, tg)
+    if others:
+        rec["by_gene"] = others
     return rec
 
 

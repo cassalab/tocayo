@@ -142,6 +142,84 @@ def test_inframe_skip_with_junction_stop():
     assert sk["frame"] == "in_frame_stop" and sk["ptc_cds"] == 70
 
 
+FS_CDS = "ATG" "GCA" "GCA" "GCT" "AAG" "CAG" "CAG" "CAG" "CAG" "CAG" "CTT" "AAC" "CAG" "CAG" "TGA"  # MAAAKQQQQQLNQQ*
+
+
+def fs_model(strand=1):
+    """Two-exon gene with a 45 nt CDS: 24 nt in exon 1, 21 nt in exon 2. Plus strand: exons 100-129, 200-259,
+    CDS g.106-129 + g.200-220. The minus-strand model is the mirror image (g -> 301 - g) with the same CDS."""
+    if strand == 1:
+        d = {"exons": [[100, 129], [200, 259]], "tl_start": 106, "tl_end": 220}
+    else:
+        d = {"exons": [[172, 201], [42, 101]], "tl_start": 81, "tl_end": 195}
+    return GeneModel(dict(d, gene="FS", gene_id="G", chrom="1", strand=strand, canonical="T1", protein_length=14, cds_seq=FS_CDS))
+
+
+def test_frameshift_ptc_plus_strand():
+    gm = fs_model(1)
+    # c.3_4insT: ATG T GCA GCA GCT AAG -> Cys2, stop codon TAA at codon 5 (p.Ala2CysfsTer4)
+    assert gm.frameshift_ptc(108, "G", "GT") == (2, 5, 1)
+    # c.5_6del: ATG GGC AGC TAA -> Gly2, stop at codon 4
+    assert gm.frameshift_ptc(109, "GCA", "G") == (2, 4, -2)
+    # c.27_28insA in exon 2: ... ACA GCT TAA -> Thr10, stop at codon 12 (p.Gln10ThrfsTer3)
+    assert gm.frameshift_ptc(202, "G", "GA") == (10, 12, 1)
+    # c.23_24del, the last two bases of exon 1: CCA GCA GCT TAA -> Pro8, stop at codon 11
+    assert gm.frameshift_ptc(127, "CAG", "C") == (8, 11, -2)
+
+
+def test_frameshift_ptc_minus_strand():
+    gm = fs_model(-1)
+    assert gm.g2cds(195) == 1 and gm.g2cds(81) == 45
+    # same c.3_4insT: anchor is the genomic base of c.4 (complement C); the inserted T is read as A on the plus strand
+    assert gm.frameshift_ptc(192, "C", "CA") == (2, 5, 1)
+    # c.4_5del (genomic 191-192): ATG AGC AGC TAA
+    assert gm.frameshift_ptc(190, "TGC", "T") == (2, 4, -2)
+    # c.27_28insA: anchor = c.28 (genomic 98)
+    assert gm.frameshift_ptc(98, "G", "GT") == (10, 12, 1)
+
+
+def test_frameshift_ptc_readthrough():
+    # c.5del: the new frame (GAG CAG CTA AGC ... TTA ACC AGC AGT GA) has no stop before the native CDS end
+    assert fs_model(1).frameshift_ptc(109, "GC", "G") == (2, None, -1)
+    assert fs_model(-1).frameshift_ptc(190, "TG", "T") == (2, None, -1)
+
+
+def test_frameshift_ptc_exon_edge_repeat():
+    # duplication of c.25 (first base of exon 2, C) written with an intronic anchor: same as c.25_26insC
+    # -> CCA GCA GCT TAA: Pro9, stop at codon 12
+    assert fs_model(1).frameshift_ptc(199, "T", "TC") == (9, 12, 1)
+    # minus strand mirror: the left-aligned insertion lies between c.25 (g.101) and the intron (g.102)
+    assert fs_model(-1).frameshift_ptc(101, "G", "GG") == (9, 12, 1)
+
+
+def test_frameshift_ptc_outside_cds():
+    gm = fs_model(1)
+    assert gm.frameshift_ptc(103, "C", "CA") is None        # 5' UTR
+    assert gm.frameshift_ptc(129, "G", "GA") is None        # insertion between the last exon base and the intron
+    assert gm.frameshift_ptc(128, "AGT", "A") is None       # deletion runs from the exon into the intron
+    assert gm.frameshift_ptc(108, "C", "CT") is None        # reference allele does not match the CDS
+    gm.cds_seq = ""
+    assert gm.frameshift_ptc(108, "G", "GT") is None        # no sequence
+
+
+def test_query_frameshift_stop_from_sequence():
+    """Without a VEP stop offset the stop codon is read from the sequence; read-through leaves it unknown."""
+    q = pd.DataFrame({"gene": ["FS", "FS"], "chrom": ["1", "1"], "pos": [202, 109], "ref": ["G", "GC"], "alt": ["GA", "G"],
+                      "consequence": ["frameshift", "frameshift"], "vep_protein_start": [None, None],
+                      "vep_fs_ter_offset": [None, None], "vep_fs_start": [None, None], "cv_protein_position": [10, 2]})
+    out = context.add_query_geometry(q, {"FS": fs_model(1)})
+    assert out.loc[0, "ptc_residue"] == 12 and out.loc[0, "fs_first_altered"] == 10 and out.loc[0, "fs_ptc_exon"] == 2
+    assert not out.loc[0, "fs_readthrough"] and out.loc[0, "nmd_predicted"] is False
+    assert pd.isna(out.loc[1, "ptc_residue"]) and out.loc[1, "fs_readthrough"] and out.loc[1, "nmd_predicted"] is None
+
+
+def test_start_codon_hits():
+    # toy_model: start codon at g.130-132 (plus strand)
+    df = pd.DataFrame({"gene": ["TOY"] * 5, "pos": [131, 133, 128, 129, 130],
+                       "ref": ["T", "G", "AAG", "A", "A"], "alt": ["C", "A", "A", "AT", "AT"]})
+    assert list(context.start_codon_hits(df, {"TOY": toy_model()})) == [True, False, True, False, True]
+
+
 def test_gene_config_mechanism():
     r = {"consequence": "nonsense", "gene": "G", "nmd_predicted": True, "ptc_residue": 10, "annotated": False}
     gt = pd.DataFrame({"hi_score": [None], "lof_plp": [0], "lof_blb": [5], "lof_vus": [5], "lof_plp_share": [0.0]}, index=["G"])
@@ -156,3 +234,17 @@ if __name__ == "__main__":
             f()
             n += 1
     print(f"{n} tests passed")
+
+
+def test_exons_within_deletion():
+    gm = toy_model()
+    # deletion g.190-245 (anchor at 189) removes exon 2 (200-239) entirely; exons 1 and 3 untouched
+    ref = "N" * (245 - 189 + 1)
+    assert context.exons_within(gm, 189, ref, "N") == [2]
+    assert context.exons_within(gm, 189, "NN", "N") == []          # 1 bp deletion
+    assert context.exons_within(gm, 150, "N" * 200, "N") == [2, 3]  # g.151-349: exons 2 and 3
+    assert context.exons_within(gm, 150, "N", "NA") == []           # insertion
+    sk = gm.skip_exon_consequence(2)
+    if sk.get("ptc_cds") is not None:
+        e = context._skip_ptc_exon(gm, sk)
+        assert e != e or 3 <= e <= gm.n_exons                       # new stop lies downstream of the removed exon

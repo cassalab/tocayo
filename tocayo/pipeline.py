@@ -98,17 +98,20 @@ def run(queries, kb_path, cache_dir, profile="acmg_svi", params=None, annotation
     q = context.add_query_geometry(q, models)
     q = context.add_neighbours(q, kb_sub)
     gt = context.gene_lof_table(kb_sub, context.load_clingen_dosage(clingen))
-    # SpliceAI for the P/LP missense partners cited by PS1/PM5 (splicing caveat)
-    nb_ids = sorted({n["nb_id"] for col in ("nb_same_aa", "nb_diff_aa", "nb_splice_site") for lst in q[col] for n in lst if n["cls"] in context.PLP})
+    # SpliceAI for partner variants: P/LP missense partners cited by PS1/PM5 (splicing caveat), and classified
+    # (P/LP and B/LB) partners at the same splice site or the same genomic position (SpliceAI strength)
+    splice_cols = ("nb_splice_site", "nb_splice_pos")
+    nb_ids = sorted({n["nb_id"] for col in ("nb_same_aa", "nb_diff_aa") for lst in q[col] for n in lst if n["cls"] in context.PLP}
+                    | {n["nb_id"] for col in splice_cols for lst in q[col] for n in lst if n["cls"] in context.PLP | context.BLB})
     if nb_ids:
-        log(f"annotating {len(nb_ids)} P/LP partner variants (missense partners: splicing check; splice-site partners: SpliceAI strength)")
+        log(f"annotating {len(nb_ids)} partner variants (P/LP missense partners: splicing check; splice-site and same-position partners: SpliceAI strength)")
         nb_ann = _annotate(nb_ids, cache, annotation, workers, log)
-        for col in ("nb_same_aa", "nb_diff_aa", "nb_splice_site"):
+        for col in ("nb_same_aa", "nb_diff_aa") + splice_cols:
             for lst in q[col]:
                 for n in lst:
                     a = nb_ann.get(n["nb_id"])
                     n["spliceai"] = a.get("spliceai_max") if a else None
-    n_nb = int((q["nb_same_aa"].map(len) + q["nb_diff_aa"].map(len) + q["nb_trunc_exon"].map(len) + q["nb_splice_site"].map(len)).sum())
+    n_nb = int(sum(q[c].map(len).sum() for c in ("nb_same_aa", "nb_diff_aa", "nb_trunc_exon", "nb_splice_site", "nb_splice_pos")))
     log(f"{n_nb} classified ClinVar neighbour links found")
 
     log.step(f"6. Evidence ({prof.NAME})")
@@ -195,9 +198,10 @@ def _trace(r, ev, comb):
             "vep_rsid", "vep_revel", "vep_alphamissense", "vep_alphamissense_class", "vep_spliceai_max", "vep_cadd_phred",
             "vep_gnomad_exomes_af", "vep_gnomad_genomes_af", "vep_gnomad_grpmax_af", "vep_in_gnomad", "vep_loftee",
             "vep_loftee_filter", "vep_loftee_flags", "vep__error", "annotated", "g_exon", "g_n_exons", "g_cds", "g_protein_length",
-            "g_isoform_frac", "g_splice_exon", "g_splice_type", "ptc_residue", "ptc_from_vep", "nmd_predicted",
-            "removed_fraction", "skip", "next_met", "plp_before_next_met", "plp_downstream_any", "plp_downstream_missense",
-            "nb_same_aa", "nb_diff_aa", "nb_trunc_exon", "nb_splice_site"]
+            "g_isoform_frac", "g_splice_exon", "g_splice_type", "ptc_residue", "ptc_from_vep", "fs_first_altered",
+            "fs_readthrough", "fs_ptc_exon", "nmd_predicted", "removed_fraction", "skip", "next_met", "plp_before_next_met",
+            "plp_downstream_any", "plp_downstream_missense", "nb_same_aa", "nb_diff_aa", "nb_trunc_exon", "nb_trunc_ptc_exon",
+            "nb_start_codon", "nb_ptc_before_next_met", "nb_splice_site", "nb_splice_pos", "exons_deleted", "del_ptc_exon"]
     t = {k: _clean(r.get(k)) for k in keep}
     t["evidence"] = [e.as_dict() for e in ev]
     t["result"] = comb
@@ -270,6 +274,9 @@ def render_trace(t):
         if t.get("ptc_residue"):
             L.append(f"- premature stop at p.{int(t['ptc_residue'])}; NMD predicted: {t.get('nmd_predicted')}; "
                      f"protein removed {_f(t.get('removed_fraction'), '{:.0%}')}; P/LP (>=1*) missense/in-frame downstream: {t.get('plp_downstream_missense') if t.get('plp_downstream_missense') is None else int(t['plp_downstream_missense'])}")
+        if t.get("fs_readthrough"):
+            L.append(f"- frameshift from p.{int(t['fs_first_altered']) if t.get('fs_first_altered') else '?'}: the new reading frame has no stop codon "
+                     f"before the end of the native CDS (read-through into the 3' UTR)")
         if t.get("skip"):
             s = t["skip"]
             L.append(f"- skipping exon {s['exon']}: {s['frame']}" + (f", new PTC at c.{s.get('ptc_cds')}, NMD {s.get('nmd')}" if s['frame'] in ('out_of_frame', 'in_frame_stop') else "")
@@ -280,7 +287,11 @@ def render_trace(t):
         L.append("- no gene model")
     L.append("")
     nb = [("same amino acid change", t.get("nb_same_aa")), ("other missense at this residue", t.get("nb_diff_aa")),
-          ("truncating variants in this exon", t.get("nb_trunc_exon")), ("variants at this splice site", t.get("nb_splice_site"))]
+          ("truncating variants in this exon", t.get("nb_trunc_exon")),
+          ("truncating variants in the exon of the new stop codon", t.get("nb_trunc_ptc_exon")),
+          ("other variants at the start codon", t.get("nb_start_codon")),
+          ("truncating variants before the next in-frame Met", t.get("nb_ptc_before_next_met")),
+          ("variants at this splice site", t.get("nb_splice_site")), ("other alleles at this position", t.get("nb_splice_pos"))]
     nb = [(a, b) for a, b in nb if b]
     L.append("**4. Classified ClinVar neighbours**")
     if not nb:

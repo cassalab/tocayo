@@ -119,6 +119,17 @@ def add_geometry(df, models, gene_col="gene"):
 # ------------------------------------------------------------------------------------------------
 # Query context
 # ------------------------------------------------------------------------------------------------
+def _for_gene(rec, gene):
+    """The VEP record for ClinVar's gene where the default transcript belongs to an overlapping gene."""
+    if not rec or not isinstance(gene, str) or rec.get("gene") in (None, gene):
+        return rec
+    alt = (rec.get("by_gene") or {}).get(gene)
+    if alt is None:
+        return rec
+    keep = {k: v for k, v in rec.items() if k not in ("by_gene", "spliceai_max", "spliceai_detail")}
+    return {**keep, **alt}
+
+
 def build_query_frame(resolved, kb, ann, models_needed=True):
     """resolved: list of (query, variant_id, note). kb: ClinVar KB frame. ann: dict variant_id -> VEP slim record."""
     q = pd.DataFrame(resolved, columns=["query", "variant_id", "input_note"])
@@ -137,8 +148,8 @@ def build_query_frame(resolved, kb, ann, models_needed=True):
         if isinstance(cv[c].dtype, pd.CategoricalDtype):
             cv[c] = cv[c].astype(object)
     q = q.merge(cv, on="variant_id", how="left")
-    a = pd.DataFrame([ann.get(v, {}) if isinstance(v, str) else {} for v in q["variant_id"]])
-    a = a.drop(columns=[c for c in ("variant_id",) if c in a.columns])
+    a = pd.DataFrame([_for_gene(ann.get(v, {}) if isinstance(v, str) else {}, g) for v, g in zip(q["variant_id"], q["cv_gene"])])
+    a = a.drop(columns=[c for c in ("variant_id", "by_gene") if c in a.columns])
     a.columns = ["vep_" + c for c in a.columns]
     q = pd.concat([q.reset_index(drop=True), a.reset_index(drop=True)], axis=1)
     for c in ["vep_gene", "vep_consequence_terms", "vep_protein_start", "vep_amino_acids", "vep_revel", "vep_spliceai_max",
@@ -174,7 +185,65 @@ def kb_frame_for_rules(kb, genes, models):
     # residue on the canonical transcript; fall back to the HGVS protein position if unmapped
     # (only for genes with no gene model: another transcript's numbering must not be joined to canonical residues)
     sub["residue"] = sub["g_residue"].where(sub["g_residue"].notna() | sub["g_n_exons"].notna(), sub["protein_position"])
+    sub["hits_start_codon"] = start_codon_hits(sub, models)
     return sub
+
+
+def start_codon_hits(df, models, gene_col="gene"):
+    """True where the allele changes a base of the canonical start codon (CDS positions 1-3). An insertion
+    counts only when it falls between two start-codon bases; one next to the codon leaves the ATG intact."""
+    hit = np.zeros(len(df), dtype=bool)
+    if not len(df):
+        return hit
+    lo = first_changed_pos(df).to_numpy()
+    hi = (df["pos"] + df["ref"].str.len() - 1).to_numpy()
+    ins = np.array([isinstance(a, str) and isinstance(r, str) and len(a) > len(r) and a.startswith(r)
+                    for r, a in zip(df["ref"], df["alt"])], dtype=bool)
+    left = hi  # pure insertion: new bases go between the last reference base and the next one
+    for g, idx in pd.Series(np.arange(len(df))).groupby(df[gene_col].to_numpy()).indices.items():
+        gm = models.get(g)
+        if gm is None or not gm.coding:
+            continue
+        sc = [x for x in (gm.cds2g(1), gm.cds2g(2), gm.cds2g(3)) if x is not None]
+        if not sc:
+            continue
+        sc = np.array(sc)
+        over = ((lo[idx, None] <= sc[None, :]) & (hi[idx, None] >= sc[None, :])).any(1)
+        between = np.isin(left[idx], sc) & np.isin(left[idx] + 1, sc)
+        hit[idx] = np.where(ins[idx], between, over)
+    return hit
+
+
+def _ptc_exon(gm, ptc_residue):
+    """1-based exon of the canonical transcript holding the first base of the stop codon at ptc_residue."""
+    if gm is None or not gm.coding or ptc_residue is None or ptc_residue != ptc_residue:
+        return np.nan
+    e = gm.exon_of_cds((int(ptc_residue) - 1) * 3 + 1)
+    return float(e) if 1 <= e <= gm.n_exons else np.nan
+
+
+def exons_within(gm, pos, ref, alt):
+    """1-based exons (transcript order) of the canonical transcript lying entirely inside a deletion; [] otherwise."""
+    if gm is None or not isinstance(ref, str) or not isinstance(alt, str) or len(ref) <= len(alt):
+        return []
+    try:
+        pos = int(pos)
+    except (TypeError, ValueError):
+        return []
+    k = 0
+    while k < len(alt) and ref[k] == alt[k]:   # shared prefix (VCF anchor base)
+        k += 1
+    lo, hi = pos + k, pos + len(ref) - 1 - (len(alt) - k)
+    return [i + 1 for i, (s, e) in enumerate(gm.exons) if lo <= s and e <= hi]
+
+
+def _skip_ptc_exon(gm, sk):
+    """Exon (original numbering) holding the new stop codon of an out-of-frame exon skip or exon deletion."""
+    if gm is None or not isinstance(sk, dict) or sk.get("ptc_cds") is None:
+        return np.nan
+    first_cds = max(1, gm.tx_cum[sk["exon"] - 1] + 1 - gm.cds_start_tx + 1)   # first CDS base of the removed exon
+    c = sk["ptc_cds"] + (sk.get("coding_bases_removed") or 0) if sk["ptc_cds"] >= first_cds else sk["ptc_cds"]
+    return _ptc_exon(gm, (c - 1) // 3 + 1)
 
 
 def add_query_geometry(q, models):
@@ -186,17 +255,36 @@ def add_query_geometry(q, models):
     # protein-truncation geometry
     fs_off = pd.to_numeric(q["vep_fs_ter_offset"], errors="coerce")
     fs_start = pd.to_numeric(q["vep_fs_start"], errors="coerce") if "vep_fs_start" in q else pd.Series(np.nan, index=q.index)
-    fs_ptc = (fs_start.fillna(q["residue"]) + fs_off - 1).where(fs_off.notna(), q["residue"])
-    ptc = np.where(q["consequence"] == "nonsense", q["residue"], np.where(q["consequence"] == "frameshift", fs_ptc, np.nan))
+    is_fs = (q["consequence"] == "frameshift").to_numpy()
+    # frameshifts: apply the allele to the canonical CDS and read the new frame (first altered residue, new stop codon)
+    seq = [models[g].frameshift_ptc(p, rf, al) if (f and g in models and pd.notna(p)) else None
+           for f, g, p, rf, al in zip(is_fs, q["gene"], q["pos"], q["ref"], q["alt"])]
+    seq_first = pd.Series([s[0] if s and s[0] is not None else np.nan for s in seq], index=q.index, dtype=float)
+    seq_stop = pd.Series([s[1] if s and s[1] is not None else np.nan for s in seq], index=q.index, dtype=float)
+    # VEP's stop offset where available, else the stop codon read from the sequence (NaN if it cannot be read)
+    fs_ptc = (fs_start.fillna(q["residue"]) + fs_off - 1).where(fs_off.notna(), seq_stop)
+    ptc = np.where(q["consequence"] == "nonsense", q["residue"], np.where(is_fs, fs_ptc, np.nan))
     q["ptc_residue"] = ptc
-    q["ptc_from_vep"] = (q["consequence"] == "frameshift") & fs_off.notna()
+    q["ptc_from_vep"] = is_fs & fs_off.notna()
+    q["fs_first_altered"] = np.where(is_fs, fs_start.where(fs_start.notna() & fs_off.notna(), seq_first), np.nan)
+    # new frame runs to the end of the native CDS without meeting a stop codon (continues into the 3' UTR)
+    q["fs_readthrough"] = [bool(f and s is not None and s[1] is None) for f, s in zip(is_fs, seq)]
+    # exon holding the first base of the frameshift's stop codon
+    q["fs_ptc_exon"] = [_ptc_exon(models.get(g), r) if f else np.nan for f, g, r in zip(is_fs, q["gene"], q["ptc_residue"])]
     nmd, skip_rows = [], []
     for g, r, cons, se in zip(q["gene"], q["ptc_residue"], q["consequence"], q["g_splice_exon"]):
         gm = models.get(g)
         nmd.append(gm.nmd_for_codon(r) if (gm is not None and pd.notna(r)) else None)
         skip_rows.append(gm.skip_exon_consequence(int(se)) if (gm is not None and cons == "canonical_splice" and pd.notna(se)) else None)
     q["nmd_predicted"] = nmd
+    # deletions removing whole exons: a single-exon deletion gives the same product as skipping that exon
+    q["exons_deleted"] = [exons_within(models.get(g), p, rf, al) if pd.notna(p) else []
+                          for g, p, rf, al in zip(q["gene"], q["pos"], q["ref"], q["alt"])]
+    skip_rows = [models[g].skip_exon_consequence(d[0]) if (len(d) == 1 and g in models) else s_
+                 for g, d, s_ in zip(q["gene"], q["exons_deleted"], skip_rows)]
     q["skip"] = skip_rows
+    q["del_ptc_exon"] = [_skip_ptc_exon(models.get(g), s_) if len(d) == 1 else np.nan
+                         for g, d, s_ in zip(q["gene"], q["exons_deleted"], skip_rows)]
     plen = q["g_protein_length"]
     q["removed_fraction"] = np.where(q["ptc_residue"].notna() & plen.notna(), 1 - (q["ptc_residue"] - 1) / plen, np.nan)
     q["start_loss_like"] = [c == "start_lost" or (isinstance(s, dict) and s.get("frame") == "start_loss")
@@ -261,6 +349,9 @@ def lof_mechanism(row_gene, table, min_plp=3):
 # ClinVar neighbours
 # ------------------------------------------------------------------------------------------------
 NB_COLS = ["variant_id", "variation_id", "hgvs_c", "hgvs_p", "consequence", "alt_aa", "cls", "stars"]
+NB_TRUNC = ["nb_id", "variation_id", "hgvs_c", "hgvs_p", "consequence", "cls", "stars", "nb_residue"]
+NB_LISTS = ("nb_same_aa", "nb_diff_aa", "nb_trunc_exon", "nb_trunc_ptc_exon", "nb_start_codon", "nb_ptc_before_next_met",
+            "nb_splice_site", "nb_splice_pos")
 
 
 def _collect(m, key, cols):
@@ -270,7 +361,8 @@ def _collect(m, key, cols):
 
 
 def add_neighbours(q, kb_sub):
-    """Attach lists of classified ClinVar variants that bear on each query (excluding the query itself)."""
+    """Attach lists of ClinVar variants that bear on each query (excluding the query itself). Lists hold classified
+    (P/LP, B/LB) variants, except the start-loss lists (nb_start_codon, nb_ptc_before_next_met), which hold any class."""
     qi = q.reset_index(drop=False).rename(columns={"index": "_qi"})
     cls_ok = kb_sub["cls"].isin(PLP | BLB)
     kb_c = kb_sub[cls_ok]
@@ -292,14 +384,50 @@ def add_neighbours(q, kb_sub):
     qt = qi[qi["consequence"].isin({"nonsense", "frameshift"}) & qi["g_exon"].notna()][["_qi", "variant_id", "gene", "g_exon"]]
     m = qt.merge(tr, on=["gene", "g_exon"], suffixes=("", "_nb"))
     m = m[m["variant_id"] != m["variant_id_nb"]].rename(columns={"variant_id_nb": "nb_id", "residue": "nb_residue"})
-    q["nb_trunc_exon"] = qi["_qi"].map(_collect(m, "_qi", ["nb_id", "variation_id", "hgvs_c", "hgvs_p", "consequence", "cls", "stars", "nb_residue"])).to_numpy() if len(m) else None
+    q["nb_trunc_exon"] = qi["_qi"].map(_collect(m, "_qi", NB_TRUNC)).to_numpy() if len(m) else None
+    # frameshifts: truncating variants in the exon that holds the new stop codon
+    # (and whole-exon deletions: truncating variants in the exon that holds the deletion's new stop codon)
+    if "fs_ptc_exon" in qi:
+        pe = qi["fs_ptc_exon"].where(qi["consequence"] == "frameshift")
+        if "del_ptc_exon" in qi:
+            pe = pe.fillna(qi["del_ptc_exon"])
+        qp = qi.assign(_pe=pe)[pe.notna()][["_qi", "variant_id", "gene", "_pe"]]
+        m = qp.rename(columns={"_pe": "g_exon"}).merge(tr, on=["gene", "g_exon"], suffixes=("", "_nb"))
+        m = m[m["variant_id"] != m["variant_id_nb"]].rename(columns={"variant_id_nb": "nb_id", "residue": "nb_residue"})
+        q["nb_trunc_ptc_exon"] = qi["_qi"].map(_collect(m, "_qi", NB_TRUNC)).to_numpy() if len(m) else None
+    # start-loss queries: other variants changing the start codon, and truncating variants before the next in-frame Met
+    # (any class: the rules choose which classes and review levels count)
+    sl = qi["start_loss_like"].astype(bool) if "start_loss_like" in qi else pd.Series(False, index=qi.index)
+    if sl.any() and "hits_start_codon" in kb_sub:
+        sc = kb_sub[kb_sub["hits_start_codon"].astype(bool)][["gene", "residue"] + NB_COLS]
+        m = qi[sl][["_qi", "variant_id", "gene"]].merge(sc, on="gene", suffixes=("", "_nb"))
+        m = m[m["variant_id"] != m["variant_id_nb"]].rename(columns={"variant_id_nb": "nb_id", "residue": "nb_residue"})
+        q["nb_start_codon"] = qi["_qi"].map(_collect(m, "_qi", NB_TRUNC)).to_numpy() if len(m) else None
+    met = pd.to_numeric(qi["next_met"], errors="coerce") if "next_met" in qi else pd.Series(np.nan, index=qi.index)
+    qm = qi[sl & met.notna()][["_qi", "variant_id", "gene"]].assign(next_met=met[sl & met.notna()])
+    if len(qm):
+        met_by_gene = qm.groupby("gene")["next_met"].first()  # one canonical transcript per gene
+        ta = kb_sub[kb_sub["consequence"].isin({"nonsense", "frameshift"}) & kb_sub["residue"].notna()
+                    & kb_sub["gene"].isin(met_by_gene.index)][["gene", "residue"] + NB_COLS]
+        ta = ta[(ta["residue"] >= 2) & (ta["residue"] < ta["gene"].map(met_by_gene).astype(float))]
+        m = qm.merge(ta, on="gene", suffixes=("", "_nb"))
+        m = m[(m["variant_id"] != m["variant_id_nb"]) & (m["residue"] < m["next_met"])]
+        m = m.rename(columns={"variant_id_nb": "nb_id", "residue": "nb_residue"})
+        q["nb_ptc_before_next_met"] = qi["_qi"].map(_collect(m, "_qi", NB_TRUNC)).to_numpy() if len(m) else None
     # same splice site (context for canonical splice variants)
     sp = kb_c[(kb_c["consequence"] == "canonical_splice") & kb_c["g_splice_exon"].notna()][["gene", "g_splice_exon", "g_splice_type"] + NB_COLS]
     qs = qi[(qi["consequence"] == "canonical_splice") & qi["g_splice_exon"].notna()][["_qi", "variant_id", "gene", "g_splice_exon", "g_splice_type"]]
     m = qs.merge(sp, on=["gene", "g_splice_exon", "g_splice_type"], suffixes=("", "_nb"))
     m = m[m["variant_id"] != m["variant_id_nb"]].rename(columns={"variant_id_nb": "nb_id"})
     q["nb_splice_site"] = qi["_qi"].map(_collect(m, "_qi", ["nb_id", "variation_id", "hgvs_c", "cls", "stars"])).to_numpy() if len(m) else None
-    for c in ("nb_same_aa", "nb_diff_aa", "nb_trunc_exon", "nb_splice_site"):
+    # same genomic position, other allele (context for intronic and synonymous variants that may act on splicing)
+    near = {"intronic", "synonymous"}
+    sq = kb_c[kb_c["consequence"].isin(near)][["gene", "pos"] + NB_COLS]
+    qq = qi[qi["consequence"].isin(near) & qi["pos"].notna()][["_qi", "variant_id", "gene", "pos"]]
+    m = qq.astype({"pos": float}).merge(sq.astype({"pos": float}), on=["gene", "pos"], suffixes=("", "_nb"))
+    m = m[m["variant_id"] != m["variant_id_nb"]].rename(columns={"variant_id_nb": "nb_id"})
+    q["nb_splice_pos"] = qi["_qi"].map(_collect(m, "_qi", ["nb_id", "variation_id", "hgvs_c", "cls", "stars"])).to_numpy() if len(m) else None
+    for c in NB_LISTS:
         if c not in q.columns:
             q[c] = None
         q[c] = q[c].map(lambda x: x if isinstance(x, list) else [])
