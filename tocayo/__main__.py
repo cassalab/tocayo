@@ -5,6 +5,7 @@
     python -m tocayo classify  --kb kb/clinvar_kb.parquet  -i variants.vcf  -o out/
     python -m tocayo clinvar   --kb kb/clinvar_kb.parquet  --classes VUS,CONF  -o out_clinvar/
     python -m tocayo import-vep-json  vep_output.json.gz
+    python -m tocayo backfill-cdna  --cache-dir tocayo_cache  [--genes genes.txt]
 """
 import argparse
 import os
@@ -12,7 +13,7 @@ import sys
 
 import pandas as pd
 
-from . import annotate, clinvar_kb, pipeline, rest
+from . import annotate, clinvar_kb, genes, pipeline, rest
 
 
 def _common(p):
@@ -58,7 +59,13 @@ def main(argv=None):
     g = sub.add_parser("build-genes", help="build all gene models from Ensembl GTF + CDS FASTA into the cache")
     g.add_argument("gtf")
     g.add_argument("cds_fasta")
+    g.add_argument("--cdna-fasta", help="Ensembl cDNA FASTA (cdna.all.fa.gz): adds the full transcript sequence (3' UTR)")
     g.add_argument("--cache-dir", default=os.environ.get("TOCAYO_CACHE", "tocayo_cache"))
+
+    f = sub.add_parser("backfill-cdna", help="add canonical-transcript cDNA (3' UTR) to cached gene models that lack it")
+    f.add_argument("--genes", help="file with one gene symbol per line (default: every cached coding model)")
+    f.add_argument("--cache-dir", default=os.environ.get("TOCAYO_CACHE", "tocayo_cache"))
+    f.add_argument("--workers", type=int, default=3, help="parallel Ensembl requests (keep <= 3 for the public server)")
 
     i = sub.add_parser("import-vep-json", help="load JSON-lines output of a local `vep --json` run into the cache")
     i.add_argument("json")
@@ -70,7 +77,13 @@ def main(argv=None):
         return
     if a.cmd == "build-genes":
         from . import genes_gtf
-        genes_gtf.build(a.gtf, a.cds_fasta, rest.Cache(os.path.join(a.cache_dir, "ensembl_cache.sqlite")))
+        genes_gtf.build(a.gtf, a.cds_fasta, rest.Cache(os.path.join(a.cache_dir, "ensembl_cache.sqlite")), cdna_fa=a.cdna_fasta)
+        return
+    if a.cmd == "backfill-cdna":
+        syms = [x.strip() for x in open(a.genes) if x.strip() and not x.startswith("#")] if a.genes else None
+        res = genes.backfill_cdna(rest.Cache(os.path.join(a.cache_dir, "ensembl_cache.sqlite")), syms,
+                                  log=lambda m: print(m, flush=True), workers=a.workers)
+        print(res, flush=True)
         return
     if a.cmd == "import-vep-json":
         annotate.import_vep_json(a.json, rest.Cache(os.path.join(a.cache_dir, "ensembl_cache.sqlite")))

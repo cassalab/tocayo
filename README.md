@@ -6,7 +6,8 @@ Tocayo finds ACMG/AMP evidence for sequence variants from what is already known 
 
 - takes one variant or a batch (genomic coordinates, VCF, HGVS, rsID or ClinVar ID),
 - looks up each variant in ClinVar and annotates it with Ensembl VEP (MANE Select transcript, REVEL, SpliceAI, CADD, LOFTEE, gnomAD v4),
-- builds the gene model from Ensembl (exons, CDS sequence, isoforms) to predict NMD, exon skipping and start-codon rescue,
+- builds the gene model from Ensembl (exons, CDS and cDNA sequence, isoforms) to predict NMD, exon skipping, start-codon rescue,
+  read-through into the 3' UTR (frameshift and stop-lost extensions, non-stop decay) and in-frame indel and repeat geometry,
 - applies the ACMG/AMP criteria with the published ClinGen Sequence Variant Interpretation (SVI) refinements,
 - adds Bayesian points (Tavtigian et al.) and reports a provisional class,
 - and writes a step-by-step trace for every variant, so each decision can be checked.
@@ -80,6 +81,15 @@ python -m tocayo build-genes Homo_sapiens.GRCh38.116.gtf.gz Homo_sapiens.GRCh38.
 ```
 
 The models are identical to the REST ones (checked on 185 genes: exons, CDS coordinates and sequence, protein length, isoforms).
+The full transcript sequence (cDNA, for reading a frameshifted or stop-lost frame into the 3' UTR) comes from the cDNA FASTA
+(`--cdna-fasta Homo_sapiens.GRCh38.cdna.all.fa.gz`) or, for models already in the cache, from Ensembl `/sequence/id`
+(about one transcript per second per worker):
+
+```bash
+python -m tocayo backfill-cdna --cache-dir tocayo_cache [--genes genes.txt]
+```
+
+A cDNA is used only if its length equals the summed exon lengths and it holds the CDS at the annotated position.
 
 4. Classify variants:
 
@@ -100,8 +110,8 @@ Each run prints its steps with timings, and the same steps appear in each varian
 | 1. ClinVar knowledge base | Loads the parsed ClinVar table (one row per GRCh38 allele: classification, review stars, HGVS, consequence class, protein position, amino acids) | `build-kb` from `variant_summary.txt.gz` |
 | 2. Resolve input | Genomic forms are parsed directly. HGVS names are matched to ClinVar's own names first, then sent to Ensembl Variant Recoder, as are rsIDs. ClinVar VCV IDs are looked up in the knowledge base. Indels are left-aligned against GRCh38 so they match ClinVar's alleles | Ensembl `/variant_recoder`, `/sequence/region` |
 | 3. Annotate | Consequence on the MANE Select transcript (else Ensembl canonical), HGVS, REVEL, AlphaMissense, SpliceAI (masked, highest delta score over the gene's transcripts), CADD, LOFTEE, gnomAD v4 exome and genome frequencies and the group maximum over non-bottlenecked groups | Ensembl VEP REST, release 116, or your own VEP output |
-| 4. Gene model | Canonical (MANE Select) transcript exons, CDS sequence and protein, and the coding exons of every protein-coding isoform | Ensembl `/lookup/symbol` and `/sequence/id`, or the release 116 GTF and CDS FASTA (`build-genes`) |
-| 5. Geometry and neighbours | Exon number, CDS and protein position, NMD prediction (stop codon 50 or more nt before the last exon junction), consequence of skipping an exon at a disrupted splice site (in or out of frame, position of the new stop codon, NMD), next in-frame Met for start loss, share of isoforms containing the position. Then the classified ClinVar variants at the same residue, in the same exon and at the same splice site, plus per-gene LoF statistics | computed locally |
+| 4. Gene model | Canonical (MANE Select) transcript exons, CDS and cDNA sequence (3' UTR) and protein, and the coding exons of every protein-coding isoform | Ensembl `/lookup/symbol` and `/sequence/id`, or the release 116 GTF and CDS (and cDNA) FASTA (`build-genes`) |
+| 5. Geometry and neighbours | Exon number, CDS and protein position, NMD prediction (stop codon 50 or more nt before the last exon junction), consequence of skipping an exon at a disrupted splice site (in or out of frame, position of the new stop codon, NMD), next in-frame Met for start loss, share of isoforms containing the position. Frameshifts and stop-lost variants are read on into the 3' UTR (new stop codon, codons added, non-stop decay when no stop codon is met); in-frame indels get the residues changed, the length change, whether they lie in one coding exon, and the repeat unit and copy number of a simple sequence repeat at the site. Then the classified ClinVar variants at the same residue, in the same exon and at the same splice site, other stop-lost variants in the gene and in-frame indels at overlapping or adjacent residues, plus per-gene LoF statistics | computed locally |
 | 6. Evidence | Each criterion is evaluated and recorded as applied or not, with points and a one-line reason. Points are summed into a class | rule profile (default `acmg_svi`) |
 
 ## Criteria implemented

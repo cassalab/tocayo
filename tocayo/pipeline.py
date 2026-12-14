@@ -96,7 +96,7 @@ def run(queries, kb_path, cache_dir, profile="acmg_svi", params=None, annotation
     kb_sub = context.kb_frame_for_rules(kb, gene_list, models)
     log(f"{len(kb_sub):,} ClinVar variants in the {len(gene_list)} query genes mapped to canonical transcripts")
     q = context.add_query_geometry(q, models)
-    q = context.add_neighbours(q, kb_sub)
+    q = context.add_neighbours(q, kb_sub, models)
     gt = context.gene_lof_table(kb_sub, context.load_clingen_dosage(clingen))
     # SpliceAI for partner variants: P/LP missense partners cited by PS1/PM5 (splicing caveat), and classified
     # (P/LP and B/LB) partners at the same splice site or the same genomic position (SpliceAI strength)
@@ -201,7 +201,10 @@ def _trace(r, ev, comb):
             "g_isoform_frac", "g_splice_exon", "g_splice_type", "ptc_residue", "ptc_from_vep", "fs_first_altered",
             "fs_readthrough", "fs_ptc_exon", "nmd_predicted", "removed_fraction", "skip", "next_met", "plp_before_next_met",
             "plp_downstream_any", "plp_downstream_missense", "nb_same_aa", "nb_diff_aa", "nb_trunc_exon", "nb_trunc_ptc_exon",
-            "nb_start_codon", "nb_ptc_before_next_met", "nb_splice_site", "nb_splice_pos", "exons_deleted", "del_ptc_exon"]
+            "nb_start_codon", "nb_ptc_before_next_met", "nb_splice_site", "nb_splice_pos", "exons_deleted", "del_ptc_exon",
+            "fs_ext_codons", "stoplost_ext_codons", "nsd_predicted", "if_first_res", "if_last_res", "if_aa_delta",
+            "if_within_exon", "if_repeat_unit", "if_repeat_copies", "if_repeat_gstart", "if_repeat_gend", "nb_stop_lost",
+            "nb_inframe"]
     t = {k: _clean(r.get(k)) for k in keep}
     t["evidence"] = [e.as_dict() for e in ev]
     t["result"] = comb
@@ -242,6 +245,16 @@ def _f(x, fmt="{:.3g}"):
     return "n/a" if x is None else fmt.format(x)
 
 
+def _ext_note(t, ext, stop_lost=False):
+    if t.get("nsd_predicted") is True:
+        return "; no stop codon before the end of the transcript: non-stop decay predicted"
+    if ext is None:
+        return ""
+    if stop_lost:
+        return f"; protein extended by {int(ext)} amino acids to the next in-frame stop codon"
+    return f"; new stop codon at p.{int(t['ptc_residue']) if t.get('ptc_residue') else '?'}, {int(ext)} codons past the native stop codon"
+
+
 def render_trace(t):
     if not t.get("variant_id"):
         return f"## {t['query']}\n\nNot resolved: {t.get('note')}\n"
@@ -276,7 +289,18 @@ def render_trace(t):
                      f"protein removed {_f(t.get('removed_fraction'), '{:.0%}')}; P/LP (>=1*) missense/in-frame downstream: {t.get('plp_downstream_missense') if t.get('plp_downstream_missense') is None else int(t['plp_downstream_missense'])}")
         if t.get("fs_readthrough"):
             L.append(f"- frameshift from p.{int(t['fs_first_altered']) if t.get('fs_first_altered') else '?'}: the new reading frame has no stop codon "
-                     f"before the end of the native CDS (read-through into the 3' UTR)")
+                     f"before the end of the native CDS (read-through into the 3' UTR)" + _ext_note(t, t.get("fs_ext_codons")))
+        if t.get("consequence") == "stop_lost":
+            L.append("- stop-lost: the native stop codon becomes a sense codon" + (_ext_note(t, t.get("stoplost_ext_codons"), stop_lost=True)
+                     if t.get("stoplost_ext_codons") is not None or t.get("nsd_predicted") is not None else "; extension not read (no 3' UTR sequence)"))
+        if t.get("consequence") == "inframe_indel" and t.get("if_within_exon") is not None:
+            rng = (f"p.{int(t['if_first_res'])}" + (f"-{int(t['if_last_res'])}" if t.get("if_last_res") != t.get("if_first_res") else "")
+                   if t.get("if_first_res") is not None else "residues n/a")
+            d = t.get("if_aa_delta")
+            rep = (f"; repeat {t['if_repeat_unit']} x {t['if_repeat_copies']} (g.{t['if_repeat_gstart']}-{t['if_repeat_gend']})"
+                   if t.get("if_repeat_copies") else "; not a repeat-unit change")
+            L.append(f"- in-frame change at {rng}, net {'n/a' if d is None else f'{int(d):+d}'} aa; within one coding exon: "
+                     f"{'yes' if t['if_within_exon'] else 'no'}{rep}")
         if t.get("skip"):
             s = t["skip"]
             L.append(f"- skipping exon {s['exon']}: {s['frame']}" + (f", new PTC at c.{s.get('ptc_cds')}, NMD {s.get('nmd')}" if s['frame'] in ('out_of_frame', 'in_frame_stop') else "")
@@ -291,7 +315,9 @@ def render_trace(t):
           ("truncating variants in the exon of the new stop codon", t.get("nb_trunc_ptc_exon")),
           ("other variants at the start codon", t.get("nb_start_codon")),
           ("truncating variants before the next in-frame Met", t.get("nb_ptc_before_next_met")),
-          ("variants at this splice site", t.get("nb_splice_site")), ("other alleles at this position", t.get("nb_splice_pos"))]
+          ("variants at this splice site", t.get("nb_splice_site")), ("other alleles at this position", t.get("nb_splice_pos")),
+          ("other stop-lost variants in this gene", t.get("nb_stop_lost")),
+          ("in-frame indels at overlapping or adjacent residues", t.get("nb_inframe"))]
     nb = [(a, b) for a, b in nb if b]
     L.append("**4. Classified ClinVar neighbours**")
     if not nb:

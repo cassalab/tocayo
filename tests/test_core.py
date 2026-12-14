@@ -248,3 +248,265 @@ def test_exons_within_deletion():
     if sk.get("ptc_cds") is not None:
         e = context._skip_ptc_exon(gm, sk)
         assert e != e or 3 <= e <= gm.n_exons                       # new stop lies downstream of the removed exon
+
+
+# ------------------------------------------------------------------------------------------------
+# full transcript sequence: read-through into the 3' UTR, stop-lost, in-frame indels and repeats
+# ------------------------------------------------------------------------------------------------
+UTR5 = "GGCACC"
+# 3' UTR of fs_model (39 nt). Frame -1 relative to the CDS meets TAA at the 3rd codon; the native frame meets TAG at
+# the 5th codon past the stop codon.
+UTR3 = "CAACTAAGCGGCTAG" + "A" * 24
+
+
+def fs_cdna_model(strand=1, utr3=UTR3, **extra):
+    gm = fs_model(strand)
+    return GeneModel(dict(gm.d, cdna_seq=UTR5 + FS_CDS + utr3, **extra))
+
+
+def _mirror(g):
+    return 301 - g  # fs_model(-1) is fs_model(1) mirrored
+
+
+def _vcf_del(gm, c_lo, c_hi):
+    """VCF allele deleting frame bases c_lo..c_hi (transcript orientation), anchored on the base to the left."""
+    seq, n = gm._frame(True)
+    lo, hi = sorted(gm.tx2g(gm.cds_start_tx + c - 1) for c in (c_lo, c_hi))
+    ref = "".join(gm._frame_base(g, seq, n) for g in range(lo - 1, hi + 1))
+    return lo - 1, ref, ref[0]
+
+
+def _vcf_ins(gm, c, ins):
+    """VCF allele inserting bases ins (transcript orientation) between frame bases c and c + 1."""
+    seq, n = gm._frame(True)
+    from tocayo.genes import revcomp
+    if gm.strand == 1:
+        g = gm.tx2g(gm.cds_start_tx + c - 1)
+        b = gm._frame_base(g, seq, n)
+        return g, b, b + ins
+    g = gm.tx2g(gm.cds_start_tx + c)       # left genomic base is frame base c + 1
+    b = gm._frame_base(g, seq, n)
+    return g, b, b + revcomp(ins)
+
+
+def test_cdna_validation():
+    for st in (1, -1):
+        gm = fs_cdna_model(st)
+        assert gm.cdna_ok and gm.cdna_note is None and gm.utr3_seq == UTR3
+    assert not fs_model(1).cdna_ok and fs_model(1).utr3_seq == ""
+    bad_len = GeneModel(dict(fs_model(1).d, cdna_seq=UTR5 + FS_CDS + UTR3 + "A"))
+    assert not bad_len.cdna_ok and bad_len.cdna_note.startswith("length differs") and bad_len.utr3_seq == ""
+    bad_cds = GeneModel(dict(fs_model(1).d, cdna_seq="A" + UTR5[1:] + FS_CDS[:-1] + "C" + UTR3))
+    assert not bad_cds.cdna_ok and bad_cds.cdna_note.startswith("CDS mismatch")
+    bad_ver = fs_cdna_model(1, canonical_version="3", cdna_version=4)
+    assert not bad_ver.cdna_ok and "version" in bad_ver.cdna_note
+    assert fs_cdna_model(1, canonical_version="4", cdna_version=4).cdna_ok
+
+
+def test_read_frame_readthrough():
+    # c.5del: the new frame has no stop codon in the CDS (see test_frameshift_ptc_readthrough); in the 3' UTR it meets
+    # GAC AAC TAA -> stop codon at residue 17, two codons past the native stop codon (residue 15)
+    for st, allele in ((1, (109, "GC", "G")), (-1, (190, "TG", "T"))):
+        gm = fs_cdna_model(st)
+        assert gm.frameshift_ptc(*allele) == (2, None, -1)            # unchanged: CDS only
+        x = gm.read_frame(*allele)
+        assert (x["first_altered"], x["stop"], x["ext_codons"], x["nsd"], x["stop_in_cds"]) == (2, 17, 2, False, False)
+        # poly(A) 3' UTR without a stop codon in that frame: non-stop decay
+        x = fs_cdna_model(st, utr3="C" + "A" * 38).read_frame(*allele)
+        assert x["stop"] is None and x["nsd"] is True and x["ext_codons"] is None
+        # no cDNA: unknown
+        x = fs_model(st).read_frame(*allele)
+        assert x["stop"] is None and x["nsd"] is None and not x["utr_read"]
+    # transcript annotated without a 3' UTR (ends at the stop codon): the mRNA end is unknown, so no NSD call
+    gm = GeneModel(dict(fs_model(1).d, exons=[[100, 129], [200, 220]], cdna_seq=UTR5 + FS_CDS))
+    assert gm.cdna_ok and gm.utr3_seq == ""
+    x = gm.read_frame(109, "GC", "G")
+    assert x["stop"] is None and x["nsd"] is None
+    # a stop codon inside the CDS is read the same way as frameshift_ptc
+    x = fs_cdna_model(1).read_frame(108, "G", "GT")
+    assert (x["first_altered"], x["stop"], x["stop_in_cds"], x["ext_codons"], x["nsd"]) == (2, 5, True, None, False)
+
+
+def test_read_frame_stop_lost():
+    for st in (1, -1):
+        gm = fs_cdna_model(st)
+        g45 = gm.tx2g(gm.cds_start_tx + 44)                          # c.45, last base of the TGA stop codon
+        ref = "A" if st == 1 else "T"
+        alt = "G" if st == 1 else "C"
+        # c.45A>G: TGA -> TGG (Trp), then CAA CTA AGC GGC TAG: 5 amino acids added, stop codon at residue 20
+        x = gm.read_frame(g45, ref, alt)
+        assert (x["first_altered"], x["stop"], x["ext_codons"], x["nsd"]) == (15, 20, 5, False)
+        # in-frame deletion of the stop codon (c.43_45del): CAA CTA AGC GGC TAG -> 4 added, stop at residue 19
+        x = gm.read_frame(*_vcf_del(gm, 43, 45))
+        assert (x["first_altered"], x["stop"], x["ext_codons"], x["nsd"]) == (15, 19, 4, False)
+        x = fs_cdna_model(st, utr3="C" + "A" * 38).read_frame(g45, ref, alt)
+        assert x["stop"] is None and x["nsd"] is True
+    assert fs_cdna_model(1).read_frame(220, "C", "G") is None          # reference mismatch
+
+
+def test_inframe_change_repeat_both_strands():
+    # FS_CDS c.13-33: AAG CAG CAG CAG CAG CAG CTT (Lys5, Gln6-10, Leu11); the CAG tract crosses the exon 1/2 junction
+    # (c.24|c.25). Its maximal period-3 run is c.14-31 (AGC x 6 = CAG x 5 in codon phase).
+    for st in (1, -1):
+        for gm in (fs_cdna_model(st), fs_model(st)):                  # with and without the cDNA
+            span = tuple(sorted(gm.tx2g(gm.cds_start_tx + c - 1) for c in (14, 31)))
+            assert span == ((119, 206) if st == 1 else (_mirror(206), _mirror(119)))
+            for allele in (_vcf_del(gm, 14, 16), _vcf_del(gm, 28, 30), _vcf_del(gm, 19, 21)):
+                x = gm.inframe_change(*allele)
+                assert (x["first_res"], x["last_res"], x["aa_delta"], x["within_exon"]) == (10, 10, -1, True)   # 3'-most Gln
+                assert (x["repeat_unit"], x["repeat_copies"], (x["repeat_gstart"], x["repeat_gend"])) == ("CAG", 5, span)
+            x = gm.inframe_change(*_vcf_ins(gm, 15, "CAG"))            # duplication of one CAG
+            assert (x["first_res"], x["last_res"], x["aa_delta"], x["repeat_unit"], x["repeat_copies"]) == (10, 11, 1, "CAG", 5)
+            x = gm.inframe_change(*_vcf_del(gm, 16, 21))               # two copies deleted
+            assert (x["first_res"], x["last_res"], x["aa_delta"], x["repeat_copies"]) == (9, 10, -2, 5)
+
+
+def test_inframe_change_other_cases():
+    for st in (1, -1):
+        gm = fs_cdna_model(st)
+        # c.5_7del (CAG) in GCA GCA: Ala4 (3'-most Ala) deleted; tract c.4-11, GCA x 2
+        x = gm.inframe_change(*_vcf_del(gm, 5, 7))
+        assert (x["first_res"], x["last_res"], x["aa_delta"], x["repeat_unit"], x["repeat_copies"]) == (4, 4, -1, "GCA", 2)
+        # GGG inserted between c.6 and c.7: Gly between Ala2 and Ala3; next to a single G (c.7)
+        x = gm.inframe_change(*_vcf_ins(gm, 6, "GGG"))
+        assert (x["first_res"], x["last_res"], x["aa_delta"], x["repeat_unit"], x["repeat_copies"]) == (2, 3, 1, "G", 1)
+        # TCT inserted between c.33 and c.34 (CTT|AAC): no copy of the unit at the site
+        x = gm.inframe_change(*_vcf_ins(gm, 33, "TCT"))
+        assert (x["first_res"], x["last_res"], x["aa_delta"], x["repeat_unit"], x["repeat_copies"]) == (11, 12, 1, None, 0)
+        # frameshift: not in frame
+        x = gm.inframe_change(*_vcf_del(gm, 5, 5))
+        assert not x["within_exon"] and x["first_res"] is None
+    gm = fs_cdna_model(1)
+    # c.5_6delinsTT: GCA -> GTT, Ala2Val, no length change
+    x = gm.inframe_change(110, "CA", "TT")
+    assert (x["first_res"], x["last_res"], x["aa_delta"], x["within_exon"], x["repeat_copies"]) == (2, 2, 0, True, 0)
+    # deletion running from the last bases of exon 1 into the intron
+    x = gm.inframe_change(127, "CAGGT", "C")
+    assert x["within_exon"] is False and x["first_res"] is None
+    # c.32_34del removes TTA: CTT AAC -> CAC (His); Leu11 and Asn12 replaced by His
+    x = gm.inframe_change(*_vcf_del(gm, 32, 34))
+    assert (x["first_res"], x["last_res"], x["aa_delta"]) == (11, 12, -1)
+    # CAG inserted at the start of exon 2 with an intronic anchor: moved inside the exon, same as a CAG duplication
+    for g, st, ref, alt in ((199, 1, "T", "TCAG"), (101, -1, "G", "GCTG")):
+        x = fs_cdna_model(st).inframe_change(g, ref, alt)
+        assert (x["within_exon"], x["first_res"], x["last_res"], x["aa_delta"], x["repeat_unit"], x["repeat_copies"]) == \
+            (True, 10, 11, 1, "CAG", 5)
+    assert gm.inframe_change(108, "C", "CTTT") is None                  # reference mismatch
+    # stop codon created: the range is the changed site, aa_delta the net change in protein length (14 aa -> 10)
+    x = gm.inframe_change(*_vcf_ins(gm, 30, "TAA"))                    # p.Gln10_Leu11insTer
+    assert (x["first_res"], x["last_res"], x["aa_delta"]) == (10, 11, -4)
+    x = gm.inframe_change(206, "CTTA", "TAGA")                          # c.31_33delinsTAG: p.Leu11Ter
+    assert (x["first_res"], x["last_res"], x["aa_delta"]) == (11, 11, -4)
+
+
+def test_parse_hgvs_inframe_and_ext():
+    assert context.parse_p_inframe("p.Ile305_Ser362del") == (305, 362, -58)
+    assert context.parse_p_inframe("p.Pro80del") == (80, 80, -1)
+    assert context.parse_p_inframe("p.Gly12_Ala13insSer") == (12, 13, 1)
+    assert context.parse_p_inframe("p.(Gly12_Ala13insSerGly)") == (12, 13, 2)
+    assert context.parse_p_inframe("p.Lys5dup") == (5, 6, 1)
+    assert context.parse_p_inframe("p.Ala10_Ala12dup") == (12, 13, 3)
+    assert context.parse_p_inframe("p.Cys28_Lys29delinsTrp") == (28, 29, -1)
+    assert context.parse_p_inframe("p.Ser811_Leu812insTer") == (811, 812, None)
+    assert context.parse_p_inframe("p.Arg4fs") is None and context.parse_p_inframe("p.Arg4Trp") is None
+    assert context.parse_p_ext("p.*480Glnext*33") == 33 and context.parse_p_ext("p.Ter480GlnextTer33") == 33
+    assert context.parse_p_ext("p.Ter480GlnextTer?") is None and context.parse_p_ext("p.Ter480Gln") is None
+
+
+def _query(rows, models):
+    q = pd.DataFrame(rows, columns=["variant_id", "gene", "pos", "ref", "alt", "consequence", "hgvs_p"])
+    q["chrom"] = "1"
+    for c in ("vep_protein_start", "vep_fs_ter_offset", "vep_fs_start", "cv_protein_position"):
+        q[c] = None
+    q["ref_aa"] = q["alt_aa"] = None
+    return context.add_query_geometry(q, models)
+
+
+def test_query_geometry_new_columns():
+    gm = fs_cdna_model(1)
+    rows = [("1-109-GC-G", "FS", 109, "GC", "G", "frameshift", None),           # read-through, stop in the 3' UTR
+            ("1-108-G-GT", "FS", 108, "G", "GT", "frameshift", None),           # stop codon in the CDS
+            ("1-220-A-G", "FS", 220, "A", "G", "stop_lost", None),
+            ("x", "FS", *_vcf_del(gm, 28, 30), "inframe_indel", None),
+            ("1-150-A-G", "FS", 150, "A", "G", "intronic", None)]
+    q = _query(rows, {"FS": gm})
+    assert q.loc[0, "ptc_residue"] == 17 and q.loc[0, "fs_readthrough"] and q.loc[0, "fs_ext_codons"] == 2
+    assert q.loc[0, "nsd_predicted"] is False and q.loc[0, "removed_fraction"] == 0 and q.loc[0, "fs_ptc_exon"] == 2
+    assert q.loc[1, "ptc_residue"] == 5 and pd.isna(q.loc[1, "fs_ext_codons"]) and q.loc[1, "nsd_predicted"] is False
+    assert q.loc[2, "stoplost_ext_codons"] == 5 and q.loc[2, "nsd_predicted"] is False and pd.isna(q.loc[2, "ptc_residue"])
+    assert (q.loc[3, "if_first_res"], q.loc[3, "if_last_res"], q.loc[3, "if_aa_delta"]) == (10, 10, -1)
+    assert q.loc[3, "if_within_exon"] is True and q.loc[3, "if_repeat_unit"] == "CAG" and q.loc[3, "if_repeat_copies"] == 5
+    assert (q.loc[3, "if_repeat_gstart"], q.loc[3, "if_repeat_gend"]) == (119, 206)
+    assert q.loc[4, "nsd_predicted"] is None and pd.isna(q.loc[4, "if_first_res"]) and q.loc[4, "if_repeat_copies"] is None
+    # without the cDNA the read-through stop is unknown, as before
+    q = _query(rows[:1], {"FS": fs_model(1)})
+    assert pd.isna(q.loc[0, "ptc_residue"]) and q.loc[0, "nsd_predicted"] is None and pd.isna(q.loc[0, "fs_ext_codons"])
+    # poly(A) 3' UTR: non-stop decay, no stop residue
+    q = _query(rows[:1] + rows[2:3], {"FS": fs_cdna_model(1, utr3="C" + "A" * 38)})
+    assert q["nsd_predicted"].tolist() == [True, True] and q["ptc_residue"].isna().all() and q["stoplost_ext_codons"].isna().all()
+
+
+def test_neighbours_stop_lost_and_inframe():
+    gm = fs_cdna_model(1)
+    models = {"FS": gm}
+    d1 = _vcf_del(gm, 28, 30)          # Gln10del
+    d2 = _vcf_del(gm, 31, 33)          # Leu11del: adjacent to Gln10
+    kb = pd.DataFrame([
+        ("1-220-A-G", 220, "A", "G", "stop_lost", "p.Ter15Trp", "VUS"),
+        ("1-219-G-C", 219, "G", "C", "stop_lost", "p.Ter15Ser", "P"),           # TGA -> TCA: Ser, same extension
+        ("1-900-A-G", 900, "A", "G", "stop_lost", "p.Ter15GlnextTer7", "LP"),   # allele off the model: HGVS fallback
+        ("q", *d1, "inframe_indel", "p.Gln10del", "VUS"),
+        ("n1", *d2, "inframe_indel", "p.Leu11del", "LB"),
+        ("n2", 900, "A", "AT", "inframe_indel", "p.Ala2_Ala3insGly", "P"),     # HGVS fallback, not near Gln10
+        ("n3", 901, "A", "AT", "inframe_indel", "p.Gln9_Gln10dup", "P"),       # HGVS fallback: insertion after 10
+        ("n4", *_vcf_del(gm, 31, 31), "inframe_indel", "p.Leu11_Asn12insTer", "P"),  # placed, 1 nt: not in frame
+    ], columns=["variant_id", "pos", "ref", "alt", "consequence", "hgvs_p", "cls"])
+    kb = kb.assign(chrom="1", gene="FS", variation_id=range(len(kb)), hgvs_c=None, ref_aa=None, protein_position=None,
+                   alt_aa=None, stars=1)
+    kb_sub = context.kb_frame_for_rules(kb, ["FS"], models)
+    q = _query([("1-220-A-G", "FS", 220, "A", "G", "stop_lost", "p.Ter15Trp"),
+                ("q", "FS", *d1, "inframe_indel", "p.Gln10del")], models)
+    q = context.add_neighbours(q, kb_sub, models)
+    sl = {n["nb_id"]: n for n in q.loc[0, "nb_stop_lost"]}
+    assert set(sl) == {"1-219-G-C", "1-900-A-G"}
+    assert sl["1-219-G-C"]["nb_ext_codons"] == 5 and sl["1-219-G-C"]["nb_nsd"] is False and sl["1-219-G-C"]["cls"] == "P"
+    assert sl["1-900-A-G"]["nb_ext_codons"] == 7 and sl["1-900-A-G"]["nb_nsd"] is None
+    assert all(k in sl["1-219-G-C"] for k in context.NB_TRUNC)
+    inf = {n["nb_id"]: n for n in q.loc[1, "nb_inframe"]}
+    assert set(inf) == {"n1", "n3"}
+    assert (inf["n1"]["nb_first_res"], inf["n1"]["nb_last_res"], inf["n1"]["nb_aa_delta"]) == (11, 11, -1)
+    assert (inf["n3"]["nb_first_res"], inf["n3"]["nb_last_res"], inf["n3"]["nb_aa_delta"]) == (10, 11, 2)
+    assert q.loc[0, "nb_inframe"] == [] and q.loc[1, "nb_stop_lost"] == []
+
+
+def test_backfill_cdna_offline():
+    import tempfile
+    from tocayo import genes, rest
+    calls = []
+
+    def fake(path, payload=None, **kw):
+        calls.append((path, list(payload["ids"]), payload["type"]))
+        return [{"query": i, "id": i, "version": 1, "seq": UTR5 + FS_CDS + UTR3 if i != "T_BAD" else "ACGT"} for i in payload["ids"]]
+
+    base = dict(fs_model(1).d, canonical_version="1")
+    models = {f"G{i}": dict(base, gene=f"G{i}", canonical=f"T{i}") for i in range(120)}
+    models["GBAD"] = dict(base, gene="GBAD", canonical="T_BAD")
+    models["NC"] = {"gene": "NC", "canonical": "T_NC", "exons": [[1, 10]], "strand": 1, "chrom": "1"}   # non-coding
+    models["GMISS"] = {"_missing": 1}
+    old = rest.request
+    rest.request = fake
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            cache = rest.Cache(os.path.join(d, "c.sqlite"))
+            cache.put_many("gene_models", models)
+            assert set(cache.keys("gene_models")) == set(models)
+            res = genes.backfill_cdna(cache)
+            assert res["candidates"] == 121 and res["filled"] == 121 and res["valid"] == 120 and res["not_returned"] == 0
+            assert res["invalid"] == {"length differs": 1}
+            assert all(len(ids) <= 50 and kind == "cdna" for _, ids, kind in calls) and len(calls) == 3
+            got = cache.get_many("gene_models", ["G7", "NC"])
+            assert GeneModel(got["G7"]).utr3_seq == UTR3 and "cdna_seq" not in got["NC"]
+            calls.clear()
+            assert genes.backfill_cdna(cache)["candidates"] == 0 and not calls      # nothing left to fill
+    finally:
+        rest.request = old

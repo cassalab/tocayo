@@ -1,8 +1,9 @@
 """Build every gene model at once from Ensembl's GTF and CDS FASTA (no REST calls).
 
-    python -m tocayo build-genes Homo_sapiens.GRCh38.116.gtf.gz Homo_sapiens.GRCh38.cds.all.fa.gz
+    python -m tocayo build-genes Homo_sapiens.GRCh38.116.gtf.gz Homo_sapiens.GRCh38.cds.all.fa.gz \
+        [--cdna-fasta Homo_sapiens.GRCh38.cdna.all.fa.gz]
 
-Files: https://ftp.ensembl.org/pub/release-116/gtf/homo_sapiens/  and  .../fasta/homo_sapiens/cds/
+Files: https://ftp.ensembl.org/pub/release-116/gtf/homo_sapiens/  and  .../fasta/homo_sapiens/cds/ (and .../cdna/)
 The models are written to the same cache, in the same format as the REST lookups, so the rest of the
 pipeline cannot tell the difference. Use this for large runs; the REST route is fine for a few genes.
 """
@@ -15,14 +16,18 @@ PRIMARY = {str(i) for i in range(1, 23)} | {"X", "Y", "MT"}
 ATTR = re.compile(r'(\S+) "([^"]*)"')
 
 
-def _read_cds(path):
+def _read_cds(path, versions=None):
+    """FASTA -> {unversioned id: sequence}; versions, if a dict, receives {unversioned id: version}."""
     seqs, cur, buf = {}, None, []
     with gzip.open(path, "rt") as f:
         for line in f:
             if line.startswith(">"):
                 if cur:
                     seqs[cur] = "".join(buf)
-                cur, buf = line[1:].split(".", 1)[0].split()[0], []
+                full = line[1:].split()[0]
+                cur, buf = full.split(".", 1)[0], []
+                if versions is not None and "." in full:
+                    versions[cur] = full.split(".", 1)[1]
             else:
                 buf.append(line.strip())
     if cur:
@@ -30,7 +35,7 @@ def _read_cds(path):
     return seqs
 
 
-def build(gtf, cds_fa, cache, log=print):
+def build(gtf, cds_fa, cache, log=print, cdna_fa=None):
     t0 = time.time()
     tx = {}
     with gzip.open(gtf, "rt") as f:
@@ -53,6 +58,10 @@ def build(gtf, cds_fa, cache, log=print):
     log(f"  parsed {len(tx):,} transcripts from GTF ({time.time() - t0:.0f}s)")
     seqs = _read_cds(cds_fa)
     log(f"  read {len(seqs):,} CDS sequences ({time.time() - t0:.0f}s)")
+    cdna_ver = {}
+    cdna = _read_cds(cdna_fa, cdna_ver) if cdna_fa else {}
+    if cdna_fa:
+        log(f"  read {len(cdna):,} cDNA sequences ({time.time() - t0:.0f}s)")
     by_gene = defaultdict(list)
     for tid, t in tx.items():
         by_gene[t["gene"]].append((tid, t))
@@ -85,6 +94,8 @@ def build(gtf, cds_fa, cache, log=print):
             m["tl_start"], m["tl_end"] = lo, hi
             m["cds_seq"] = seq
             m["protein_length"] = len(seq) // 3 - (1 if stop_in_seq else 0)
+            if cid in cdna:
+                m["cdna_seq"], m["cdna_version"] = cdna[cid], cdna_ver.get(cid)
         out[g] = m
     cache.put_many("gene_models", out)
     log(f"gene models: {len(out):,} genes written to cache ({time.time() - t0:.0f}s)")

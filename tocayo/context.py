@@ -4,6 +4,8 @@ Everything here is vectorised over a pandas DataFrame so that the same code serv
 or all of ClinVar. The output is one row per query variant with plain columns (numbers, strings)
 plus a few list columns holding the ClinVar neighbours that the rules cite.
 """
+import re
+
 import numpy as np
 import pandas as pd
 
@@ -259,9 +261,16 @@ def add_query_geometry(q, models):
     # frameshifts: apply the allele to the canonical CDS and read the new frame (first altered residue, new stop codon)
     seq = [models[g].frameshift_ptc(p, rf, al) if (f and g in models and pd.notna(p)) else None
            for f, g, p, rf, al in zip(is_fs, q["gene"], q["pos"], q["ref"], q["alt"])]
-    seq_first = pd.Series([s[0] if s and s[0] is not None else np.nan for s in seq], index=q.index, dtype=float)
-    seq_stop = pd.Series([s[1] if s and s[1] is not None else np.nan for s in seq], index=q.index, dtype=float)
-    # VEP's stop offset where available, else the stop codon read from the sequence (NaN if it cannot be read)
+    # read on into the 3' UTR where the new frame has no stop codon inside the CDS, and for stop-lost variants
+    is_sl = (q["consequence"] == "stop_lost").to_numpy()
+    rfr = [models[g].read_frame(p, rf, al) if ((sl or (f and (s is None or s[1] is None))) and g in models and pd.notna(p))
+           else None for f, sl, s, g, p, rf, al in zip(is_fs, is_sl, seq, q["gene"], q["pos"], q["ref"], q["alt"])]
+    seq_first = pd.Series([s[0] if s and s[0] is not None else (x["first_altered"] if (s is None and x and x["first_altered"])
+                           else np.nan) for s, x in zip(seq, rfr)], index=q.index, dtype=float)
+    seq_stop = pd.Series([s[1] if s and s[1] is not None else (x["stop"] if (x and x["stop"]) else np.nan)
+                          for s, x in zip(seq, rfr)], index=q.index, dtype=float)
+    # VEP's stop offset where available, else the stop codon read from the sequence, in the CDS or the 3' UTR
+    # (NaN if it cannot be read, including non-stop decay)
     fs_ptc = (fs_start.fillna(q["residue"]) + fs_off - 1).where(fs_off.notna(), seq_stop)
     ptc = np.where(q["consequence"] == "nonsense", q["residue"], np.where(is_fs, fs_ptc, np.nan))
     q["ptc_residue"] = ptc
@@ -269,6 +278,18 @@ def add_query_geometry(q, models):
     q["fs_first_altered"] = np.where(is_fs, fs_start.where(fs_start.notna() & fs_off.notna(), seq_first), np.nan)
     # new frame runs to the end of the native CDS without meeting a stop codon (continues into the 3' UTR)
     q["fs_readthrough"] = [bool(f and s is not None and s[1] is None) for f, s in zip(is_fs, seq)]
+    # codons past the native stop codon (sequence-based), and non-stop decay (no stop codon before the end of the cDNA)
+    fs_ext, sl_ext, nsd = [], [], []
+    for f, sl, g, s, x in zip(is_fs, is_sl, q["gene"], seq, rfr):
+        plen = getattr(models[g], "protein_length", None) if g in models else None
+        stop = x["stop"] if x else (s[1] if s else None)
+        ext = stop - (plen + 1) if (stop and plen) else None
+        fs_ext.append(float(ext) if (f and ext is not None and ext > 0) else np.nan)
+        sl_ext.append(float(ext) if (sl and x and ext is not None and ext >= 0) else np.nan)
+        nsd.append(x["nsd"] if x else (False if (f and s is not None and s[1] is not None) else None))
+    q["fs_ext_codons"] = fs_ext
+    q["stoplost_ext_codons"] = sl_ext
+    q["nsd_predicted"] = nsd
     # exon holding the first base of the frameshift's stop codon
     q["fs_ptc_exon"] = [_ptc_exon(models.get(g), r) if f else np.nan for f, g, r in zip(is_fs, q["gene"], q["ptc_residue"])]
     nmd, skip_rows = [], []
@@ -286,12 +307,28 @@ def add_query_geometry(q, models):
     q["del_ptc_exon"] = [_skip_ptc_exon(models.get(g), s_) if len(d) == 1 else np.nan
                          for g, d, s_ in zip(q["gene"], q["exons_deleted"], skip_rows)]
     plen = q["g_protein_length"]
-    q["removed_fraction"] = np.where(q["ptc_residue"].notna() & plen.notna(), 1 - (q["ptc_residue"] - 1) / plen, np.nan)
+    # a stop codon past the native one (read-through) removes nothing: clip at 0
+    q["removed_fraction"] = np.where(q["ptc_residue"].notna() & plen.notna(),
+                                     np.maximum(0.0, 1 - (q["ptc_residue"] - 1) / plen), np.nan)
     q["start_loss_like"] = [c == "start_lost" or (isinstance(s, dict) and s.get("frame") == "start_loss")
                             for c, s in zip(q["consequence"], q["skip"])]
     q["next_met"] = [models[g].next_inframe_met() if (g in models and sl) else None
                      for g, sl in zip(q["gene"], q["start_loss_like"])]
+    # in-frame insertions/deletions: residues changed, length change, exon containment and sequence repeat
+    geo = [models[g].inframe_change(p, rf, al) if (c == "inframe_indel" and g in models and pd.notna(p)) else None
+           for c, g, p, rf, al in zip(q["consequence"], q["gene"], q["pos"], q["ref"], q["alt"])]
+    for col, key in IF_COLS.items():
+        vals = [x.get(key) if x else None for x in geo]
+        if col in ("if_first_res", "if_last_res", "if_aa_delta"):
+            q[col] = pd.Series([np.nan if v is None else float(v) for v in vals], index=q.index, dtype=float)
+        else:
+            q[col] = pd.Series(vals, index=q.index, dtype=object)
     return q
+
+
+IF_COLS = {"if_first_res": "first_res", "if_last_res": "last_res", "if_aa_delta": "aa_delta", "if_within_exon": "within_exon",
+           "if_repeat_unit": "repeat_unit", "if_repeat_copies": "repeat_copies", "if_repeat_gstart": "repeat_gstart",
+           "if_repeat_gend": "repeat_gend"}
 
 
 def gene_lof_table(kb_sub, clingen=None):
@@ -351,7 +388,60 @@ def lof_mechanism(row_gene, table, min_plp=3):
 NB_COLS = ["variant_id", "variation_id", "hgvs_c", "hgvs_p", "consequence", "alt_aa", "cls", "stars"]
 NB_TRUNC = ["nb_id", "variation_id", "hgvs_c", "hgvs_p", "consequence", "cls", "stars", "nb_residue"]
 NB_LISTS = ("nb_same_aa", "nb_diff_aa", "nb_trunc_exon", "nb_trunc_ptc_exon", "nb_start_codon", "nb_ptc_before_next_met",
-            "nb_splice_site", "nb_splice_pos")
+            "nb_splice_site", "nb_splice_pos", "nb_stop_lost", "nb_inframe")
+
+_P_INDEL = re.compile(r"^p\.\(?(?P<p1>\d+)(?:_[A-Z][a-z]{2}(?P<p2>\d+))?(?P<op>delins|del|dup|ins)(?P<ins>(?:[A-Z][a-z]{2}|\*)*)\)?$")
+_P_EXT = re.compile(r"^p\.\(?(?:Ter|\*)\d+[A-Z][a-z]{2}ext(?:Ter|\*)(?P<n>\d+|\?)\)?$")
+
+
+def parse_p_inframe(hgvs_p):
+    """(first_res, last_res, aa_delta) from an HGVS p. in-frame deletion, duplication, insertion or deletion-insertion,
+    e.g. p.Ile305_Ser362del, p.Pro80del, p.Gly12_Ala13insSer, p.Lys5dup, p.Cys28_Lys29delinsTrp; None if not one.
+    Same convention as GeneModel.inframe_change: deletions and deletion-insertions give the residues replaced,
+    insertions and duplications the two residues flanking the inserted ones. aa_delta is None when the inserted
+    sequence holds a stop codon."""
+    if not isinstance(hgvs_p, str):
+        return None
+    m = _P_INDEL.match(re.sub(r"^p\.\(?[A-Z][a-z]{2}", "p.", hgvs_p))
+    if not m:
+        return None
+    p1 = int(m["p1"])
+    p2 = int(m["p2"]) if m["p2"] else p1
+    ins = re.findall(r"[A-Z][a-z]{2}|\*", m["ins"])
+    n_ins = None if any(a in ("Ter", "*") for a in ins) else len(ins)
+    op = m["op"]
+    if op == "del":
+        return (p1, p2, -(p2 - p1 + 1)) if not ins else None
+    if op == "dup":
+        return (p2, p2 + 1, p2 - p1 + 1) if not ins else None
+    if op == "ins":
+        return (p1, p2, n_ins) if (ins and m["p2"]) else None
+    return (p1, p2, None if n_ins is None else n_ins - (p2 - p1 + 1)) if ins else None
+
+
+def parse_p_ext(hgvs_p):
+    """Amino acids added by a stop-lost extension named in HGVS p., e.g. p.*480Glnext*33 or p.Ter480GlnextTer33 -> 33;
+    None when not given (ext*? or no ext)."""
+    m = _P_EXT.match(hgvs_p) if isinstance(hgvs_p, str) else None
+    return int(m["n"]) if m and m["n"] != "?" else None
+
+
+def _partner_ext(gm, pos, ref, alt, hgvs_p):
+    """(ext_codons, nsd) of a stop-lost partner: read from the sequence when its allele can be placed, else ext from
+    HGVS p."""
+    x = gm.read_frame(pos, ref, alt) if gm is not None and pd.notna(pos) else None
+    if x and (x["ext_codons"] is not None or x["nsd"]):
+        return x["ext_codons"], x["nsd"]
+    return parse_p_ext(hgvs_p), None
+
+
+def _partner_range(gm, pos, ref, alt, hgvs_p):
+    """(first_res, last_res, aa_delta) of an in-frame indel: geometry from its allele when the allele can be placed on
+    the CDS (None if it is then not in frame or changes no residue), else HGVS p."""
+    x = gm.inframe_change(pos, ref, alt) if gm is not None and pd.notna(pos) else None
+    if x is None or x.get("length_change") is None:
+        return parse_p_inframe(hgvs_p) or (None, None, None)
+    return x["first_res"], x["last_res"], x["aa_delta"]
 
 
 def _collect(m, key, cols):
@@ -360,9 +450,12 @@ def _collect(m, key, cols):
     return m.groupby(key)["_d"].agg(list)
 
 
-def add_neighbours(q, kb_sub):
+def add_neighbours(q, kb_sub, models=None):
     """Attach lists of ClinVar variants that bear on each query (excluding the query itself). Lists hold classified
-    (P/LP, B/LB) variants, except the start-loss lists (nb_start_codon, nb_ptc_before_next_met), which hold any class."""
+    (P/LP, B/LB) variants, except the start-loss lists (nb_start_codon, nb_ptc_before_next_met), the stop-lost list
+    (nb_stop_lost) and the in-frame list (nb_inframe), which hold any class. models (gene -> GeneModel) is used to
+    read partner geometry from the partners' alleles; without it, geometry comes from their HGVS p. names."""
+    models = models or {}
     qi = q.reset_index(drop=False).rename(columns={"index": "_qi"})
     cls_ok = kb_sub["cls"].isin(PLP | BLB)
     kb_c = kb_sub[cls_ok]
@@ -427,6 +520,39 @@ def add_neighbours(q, kb_sub):
     m = qq.astype({"pos": float}).merge(sq.astype({"pos": float}), on=["gene", "pos"], suffixes=("", "_nb"))
     m = m[m["variant_id"] != m["variant_id_nb"]].rename(columns={"variant_id_nb": "nb_id"})
     q["nb_splice_pos"] = qi["_qi"].map(_collect(m, "_qi", ["nb_id", "variation_id", "hgvs_c", "cls", "stars"])).to_numpy() if len(m) else None
+    # stop-lost queries, and frameshifts that read through to the end of the mRNA (non-stop decay): other stop-lost
+    # variants in the gene (any class), with the length of their extension
+    nsd_fs = (qi["consequence"] == "frameshift") & (qi["nsd_predicted"] == True) if "nsd_predicted" in qi else False  # noqa: E712
+    qsl = qi[(qi["consequence"] == "stop_lost") | nsd_fs][["_qi", "variant_id", "gene"]]
+    if len(qsl):
+        sl = kb_sub[(kb_sub["consequence"] == "stop_lost") & kb_sub["gene"].isin(set(qsl["gene"]))][["gene", "residue", "pos", "ref", "alt"] + NB_COLS]
+        ext = [_partner_ext(models.get(g), p, rf, al, hp) for g, p, rf, al, hp in zip(sl["gene"], sl["pos"], sl["ref"], sl["alt"], sl["hgvs_p"])]
+        sl = sl.assign(nb_ext_codons=pd.Series([e[0] for e in ext], index=sl.index, dtype=object),
+                       nb_nsd=pd.Series([e[1] for e in ext], index=sl.index, dtype=object))
+        m = qsl.merge(sl.drop(columns=["pos", "ref", "alt"]), on="gene", suffixes=("", "_nb"))
+        m = m[m["variant_id"] != m["variant_id_nb"]].rename(columns={"variant_id_nb": "nb_id", "residue": "nb_residue"})
+        q["nb_stop_lost"] = qi["_qi"].map(_collect(m, "_qi", NB_TRUNC + ["nb_ext_codons", "nb_nsd"])).to_numpy() if len(m) else None
+    # in-frame indel queries: in-frame indels in the gene (any class) whose residue range overlaps or adjoins the query's
+    qin = qi[qi["consequence"] == "inframe_indel"]
+    if len(qin):
+        first = qin["if_first_res"] if "if_first_res" in qin else pd.Series(np.nan, index=qin.index)
+        last = qin["if_last_res"] if "if_last_res" in qin else pd.Series(np.nan, index=qin.index)
+        # HGVS p. only when the query's own allele could not be placed on the CDS
+        placed = qin["if_within_exon"].notna() if "if_within_exon" in qin else pd.Series(False, index=qin.index)
+        hp = [parse_p_inframe(h) if (pd.isna(f) and not pl) else None for f, h, pl in zip(first, qin["hgvs_p"], placed)]
+        qin = qin.assign(_f=[f if pd.notna(f) else (h[0] if h else np.nan) for f, h in zip(first, hp)],
+                         _l=[v if pd.notna(v) else (h[1] if h else np.nan) for v, h in zip(last, hp)])
+        qin = qin[qin["_f"].notna()][["_qi", "variant_id", "gene", "_f", "_l"]]
+        ifr = kb_sub[(kb_sub["consequence"] == "inframe_indel") & kb_sub["gene"].isin(set(qin["gene"]))][["gene", "residue", "pos", "ref", "alt"] + NB_COLS]
+        geo = [_partner_range(models.get(g), p, rf, al, h) for g, p, rf, al, h in zip(ifr["gene"], ifr["pos"], ifr["ref"], ifr["alt"], ifr["hgvs_p"])]
+        ifr = ifr.assign(nb_first_res=[x[0] for x in geo], nb_last_res=[x[1] for x in geo],
+                         nb_aa_delta=pd.Series([x[2] for x in geo], index=ifr.index, dtype=object))
+        ifr = ifr[ifr["nb_first_res"].notna()].drop(columns=["pos", "ref", "alt"])
+        m = qin.merge(ifr, on="gene", suffixes=("", "_nb"))
+        m = m[(m["variant_id"] != m["variant_id_nb"]) & (m["nb_first_res"] <= m["_l"] + 1) & (m["nb_last_res"] >= m["_f"] - 1)]
+        m = m.rename(columns={"variant_id_nb": "nb_id", "residue": "nb_residue"})
+        m = m.astype({"nb_first_res": int, "nb_last_res": int}).astype({"nb_first_res": object, "nb_last_res": object})
+        q["nb_inframe"] = qi["_qi"].map(_collect(m, "_qi", NB_TRUNC + ["nb_first_res", "nb_last_res", "nb_aa_delta"])).to_numpy() if len(m) else None
     for c in NB_LISTS:
         if c not in q.columns:
             q[c] = None

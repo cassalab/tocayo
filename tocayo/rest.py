@@ -116,6 +116,11 @@ class Cache:
                                 [(k, json.dumps(v, separators=(",", ":"))) for k, v in items.items()])
             self.db.commit()
 
+    def keys(self, ns):
+        t = self._t(ns)
+        with self.lock:
+            return [k for (k,) in self.db.execute(f"SELECT k FROM {t}")]
+
     def count(self, ns):
         t = self._t(ns)
         with self.lock:
