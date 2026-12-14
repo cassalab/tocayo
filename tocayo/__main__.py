@@ -54,6 +54,8 @@ def main(argv=None):
     v.add_argument("--limit", type=int, help="evaluate at most this many variants (for testing)")
     v.add_argument("--chunk-genes", type=int, default=2000, help="genes per processing chunk")
     v.add_argument("--trace", action="store_true", help="also write trace.jsonl (several KB per variant)")
+    v.add_argument("--all-evidence", action="store_true",
+                   help="also write evidence_all_long.tsv.gz with the codes not applied and their reasons (larger)")
     _common(v)
 
     g = sub.add_parser("build-genes", help="build all gene models from Ensembl GTF + CDS FASTA into the cache")
@@ -135,7 +137,7 @@ def run_clinvar(a, kw, prof_name):
         log(f"chunk {k // a.chunk_genes + 1}: {len(gs)} genes, {len(qs):,} variants")
         res, ev, tr, clog = pipeline.run(qs, a.kb, kb=kb, log=pipeline.Log(quiet=True) if a.quiet else None, trusted_ids=True, **kw)
         parts_res.append(res)
-        parts_ev.append(ev[ev["applied"]])
+        parts_ev.append(ev if a.all_evidence else ev[ev["applied"]])
         if a.trace:
             import json
             with open(os.path.join(a.out, "trace.jsonl"), "a") as f:
@@ -144,6 +146,9 @@ def run_clinvar(a, kw, prof_name):
     res = pd.concat(parts_res, ignore_index=True)
     ev = pd.concat(parts_ev, ignore_index=True)
     res.to_csv(os.path.join(a.out, "results.tsv.gz"), sep="\t", index=False)
+    if a.all_evidence:
+        ev.to_csv(os.path.join(a.out, "evidence_all_long.tsv.gz"), sep="\t", index=False)
+        ev = ev[ev["applied"]]
     ev.to_csv(os.path.join(a.out, "evidence_applied_long.tsv.gz"), sep="\t", index=False)
     summ = res.groupby(["consequence", "class"], dropna=False).size().unstack(fill_value=0)
     summ.to_csv(os.path.join(a.out, "class_by_consequence.tsv"), sep="\t")
