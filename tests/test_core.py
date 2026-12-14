@@ -510,3 +510,17 @@ def test_backfill_cdna_offline():
             assert genes.backfill_cdna(cache)["candidates"] == 0 and not calls      # nothing left to fill
     finally:
         rest.request = old
+
+
+def test_parse_params_plain_words_and_json():
+    from tocayo.pipeline import _parse_params
+    d = {"a": 1, "b": "x", "c": None, "d": [], "e": 0.5, "f": "", "g": True}
+    cfg = _parse_params(d, {"a": "3", "b": "none", "c": "null", "d": "[1, 2]", "e": "-0.25", "f": "../rel/path.tsv",
+                            "g": "false"})
+    assert cfg == {"a": 3, "b": "none", "c": None, "d": [1, 2], "e": -0.25, "f": "../rel/path.tsv", "g": False}
+    for word in ("full", "total", "nmd", "true_ish", "", "/abs/path.parquet", ".hidden"):
+        assert _parse_params(d, {"b": word})["b"] == word
+    assert _parse_params(d, {"b": 2})["b"] == 2            # non-string values pass through
+    import pytest
+    with pytest.raises(SystemExit):
+        _parse_params(d, {"zz": "1"})

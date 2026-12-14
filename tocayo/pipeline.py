@@ -39,12 +39,23 @@ class Log:
         return out
 
 
+def _param_value(v):
+    """A --param value: JSON when it parses (numbers, true/false/null, lists, objects), else the plain string
+    (words such as none or full, file paths, empty)."""
+    if not isinstance(v, str):
+        return v
+    try:
+        return json.loads(v)
+    except ValueError:
+        return v
+
+
 def _parse_params(defaults, overrides):
     cfg = dict(defaults)
     for k, v in (overrides or {}).items():
         if k not in cfg:
             raise SystemExit(f"unknown parameter {k}; known: {', '.join(sorted(cfg))}")
-        cfg[k] = json.loads(v) if isinstance(v, str) and v[:1] in "[{0123456789.-tfn" else v
+        cfg[k] = _param_value(v)
     return cfg
 
 
